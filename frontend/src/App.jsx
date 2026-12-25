@@ -1034,7 +1034,7 @@ export default function App() {
   const monthSavingsNet = savings
     .filter((s) => s.date.startsWith(month))
     .reduce((a, s) => (s.type === "in" ? a + s.amount : a - s.amount), 0);
-  const totalOut = totalCashOut + Math.max(monthSavingsNet, 0);
+  const totalOut = totalCashOut;
   const leftToSpend = availableBudget - totalOut;
 
   const calCells = useMemo(
