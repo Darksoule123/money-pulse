@@ -490,6 +490,12 @@ export default function App() {
     }
   });
 
+  // Cross-device budget sync state
+  const [budgetSyncing, setBudgetSyncing] = useState(false);
+  const [budgetSyncError, setBudgetSyncError] = useState("");
+  const [lastBudgetSyncAt, setLastBudgetSyncAt] = useState("");
+  const incomeDraftDirtyRef = useRef(false);
+
   const [form, setForm] = useState({
     amount: "",
     category: "Food",
@@ -646,7 +652,11 @@ export default function App() {
         });
         setSavingsSyncError("");
         setLastSavingsSyncAt(
-          new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", second: "2-digit" })
+          new Date().toLocaleTimeString("en-IN", {
+            hour: "2-digit",
+            minute: "2-digit",
+            second: "2-digit",
+          })
         );
         if (!silent) {
           flash(
@@ -668,7 +678,64 @@ export default function App() {
     [recordSavingsDiff]
   );
 
+  const syncBudget = useCallback(
+    async (m = month, { silent = false, forceDraft = false } = {}) => {
+      if (!silent) setBudgetSyncing(true);
+      try {
+        const bRes = await fetch(`${API}/budget/${m}`, { cache: "no-store" });
+        if (!bRes.ok) {
+          const errText = await bRes.text();
+          const msg = `GET /budget/${m} ${bRes.status}: ${errText.slice(0, 80)}`;
+          setBudgetSyncError(msg);
+          if (!silent) flash(msg);
+          return null;
+        }
+        const b = await bRes.json();
+        const serverSalary = Number(b?.salary ?? 0);
+        setIncomes((p) => ({ ...p, [m]: serverSalary }));
+        if (forceDraft || !incomeDraftDirtyRef.current) {
+          setIncomeDraft(serverSalary ? String(serverSalary) : "");
+          incomeDraftDirtyRef.current = false;
+        }
+        const rawExtras = Array.isArray(b?.extras)
+          ? b.extras
+          : Array.isArray(b?.inflows)
+            ? b.inflows
+            : [];
+        setExtras((p) => ({
+          ...p,
+          [m]: rawExtras.map((x) => ({
+            id: x.id,
+            type: x.type,
+            amount: Number(x.amount) || 0,
+            note: x.note || x.type || "Inflow",
+            originDate: x.origin_date || x.originDate || "",
+          })),
+        }));
+        setBudgetSyncError("");
+        setLastBudgetSyncAt(
+          new Date().toLocaleTimeString("en-IN", {
+            hour: "2-digit",
+            minute: "2-digit",
+            second: "2-digit",
+          })
+        );
+        if (!silent) flash("Budget synced");
+        return b;
+      } catch (err) {
+        const msg = `Budget sync error: ${err?.message || "offline"}`;
+        setBudgetSyncError(msg);
+        if (!silent) flash(msg);
+        return null;
+      } finally {
+        if (!silent) setBudgetSyncing(false);
+      }
+    },
+    [month]
+  );
+
   function selectMonth(m) {
+    incomeDraftDirtyRef.current = false;
     setMonthNum(m);
     setCalMonth(m);
     setScope("month");
@@ -706,29 +773,11 @@ export default function App() {
   }
 
   async function loadBudgetAndSavings(m = month) {
-    try {
-      const bRes = await fetch(`${API}/budget/${m}`, { cache: "no-store" });
-      if (bRes.ok) {
-        const b = await bRes.json();
-        setIncomes((p) => ({ ...p, [m]: b.salary ?? 0 }));
-        setIncomeDraft(b.salary ? String(b.salary) : "");
-        setExtras((p) => ({
-          ...p,
-          [m]: (b.extras || []).map((x) => ({
-            id: x.id,
-            type: x.type,
-            amount: x.amount,
-            note: x.note,
-            originDate: x.origin_date,
-          })),
-        }));
-      } else {
-        setIncomeDraft(incomes[m] ? String(incomes[m]) : "");
-      }
-    } catch {
-      setIncomeDraft(incomes[m] ? String(incomes[m]) : "");
-    }
-    await syncSavings({ silent: true, sourceLabel: "load" });
+    incomeDraftDirtyRef.current = false;
+    await Promise.all([
+      syncBudget(m, { silent: true, forceDraft: true }),
+      syncSavings({ silent: true, sourceLabel: "load" }),
+    ]);
   }
 
   useEffect(() => {
@@ -739,14 +788,16 @@ export default function App() {
     loadBudgetAndSavings(month);
   }, [month]);
 
-  // Cross-device savings sync on focus, tab visibility, and while on Savings tab
+  // Cross-device sync for savings and budget on focus, tab visibility, and active tab polling
   useEffect(() => {
     function onFocus() {
       syncSavings({ silent: true, sourceLabel: "focus" });
+      syncBudget(month, { silent: true });
     }
     function onVisibility() {
       if (document.visibilityState === "visible") {
         syncSavings({ silent: true, sourceLabel: "visible" });
+        syncBudget(month, { silent: true });
       }
     }
     window.addEventListener("focus", onFocus);
@@ -757,6 +808,10 @@ export default function App() {
       intervalId = setInterval(() => {
         syncSavings({ silent: true, sourceLabel: "poll" });
       }, 12000);
+    } else if (page === "budget") {
+      intervalId = setInterval(() => {
+        syncBudget(month, { silent: true });
+      }, 12000);
     }
 
     return () => {
@@ -764,7 +819,7 @@ export default function App() {
       document.removeEventListener("visibilitychange", onVisibility);
       if (intervalId) clearInterval(intervalId);
     };
-  }, [page, syncSavings]);
+  }, [page, month, syncSavings, syncBudget]);
 
   useEffect(() => {
     if (page !== "analytics") return;
@@ -983,14 +1038,21 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ salary: val, monthly_cap: COMBINED_CAP_TARGET }),
       });
-      if (res.ok) {
-        flash("Salary saved");
+      if (!res.ok) {
+        const errText = await res.text();
+        const msg = `Salary sync failed (${res.status}): ${errText.slice(0, 80)}`;
+        setBudgetSyncError(msg);
+        flash(msg);
         return;
       }
-    } catch {
-      // Saved in localStorage
+      incomeDraftDirtyRef.current = false;
+      await syncBudget(month, { silent: true, forceDraft: true });
+      flash("Salary saved & synced");
+    } catch (err) {
+      const msg = `Salary network error: ${err?.message || "check API URL"}`;
+      setBudgetSyncError(msg);
+      flash("Salary saved locally");
     }
-    flash("Salary saved locally");
   }
 
   async function addExtraInflow(e) {
@@ -1013,21 +1075,8 @@ export default function App() {
         body: JSON.stringify(payload),
       });
       if (res.ok) {
-        const row = await res.json();
-        setExtras((p) => ({
-          ...p,
-          [month]: [
-            {
-              id: row.id,
-              type: row.type,
-              amount: row.amount,
-              note: row.note,
-              originDate: row.origin_date,
-            },
-            ...(p[month] || []),
-          ],
-        }));
-        flash("Inflow added");
+        await syncBudget(month, { silent: true });
+        flash("Inflow added & synced");
         return;
       }
     } catch {
@@ -1048,7 +1097,12 @@ export default function App() {
     const idStr = String(id);
     if (!idStr.startsWith("local-")) {
       try {
-        await fetch(`${API}/budget/inflows/${id}`, { method: "DELETE" });
+        const res = await fetch(`${API}/budget/inflows/${id}`, { method: "DELETE" });
+        if (res.ok) {
+          await syncBudget(month, { silent: true });
+          flash("Inflow removed & synced");
+          return;
+        }
       } catch {
         // Ignore offline error
       }
@@ -1359,7 +1413,10 @@ export default function App() {
         <button
           type="button"
           className={`tab-btn ${page === "budget" ? "active" : ""}`}
-          onClick={() => setPage("budget")}
+          onClick={() => {
+            setPage("budget");
+            syncBudget(month, { silent: true });
+          }}
         >
           Budget {availableBudget > 0 ? `· ${fmt(leftToSpend)} left` : ""}
         </button>
@@ -1477,9 +1534,7 @@ export default function App() {
             <h2>
               Analytics · {MONTHS[monthNum - 1]} {yearNum}
             </h2>
-            <span style={{ fontSize: 12, color: "var(--muted)" }}>
-              From /analytics/overview
-            </span>
+            <span style={{ fontSize: 12, color: "var(--muted)" }}>From /analytics/overview</span>
           </div>
 
           {analyticsError && (
@@ -1562,7 +1617,13 @@ export default function App() {
                 )}
               </div>
 
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: 14 }}>
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))",
+                  gap: 14,
+                }}
+              >
                 <div className="card">
                   <div className="stat-label" style={{ marginBottom: 10 }}>
                     Week-over-Week (Mon–Sun Variable)
@@ -1576,7 +1637,8 @@ export default function App() {
                           <tr key={d.label || idx}>
                             <td>{d.label || WEEKDAY_LABELS[idx]}</td>
                             <td className="amt">
-                              {fmt(d.current_week)} <span className="muted">vs {fmt(d.prior_week)}</span>
+                              {fmt(d.current_week)}{" "}
+                              <span className="muted">vs {fmt(d.prior_week)}</span>
                             </td>
                           </tr>
                         ))}
@@ -1839,6 +1901,31 @@ export default function App() {
 
       {page === "budget" && (
         <section className="section" style={{ borderBottom: "none" }}>
+          <div className="section-top" style={{ marginBottom: 12 }}>
+            <h2>
+              Budget · {MONTHS[monthNum - 1]} {yearNum}
+            </h2>
+            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <span style={{ fontSize: 12, color: "var(--muted)" }}>
+                {lastBudgetSyncAt ? `Last synced ${lastBudgetSyncAt}` : "Not synced yet"}
+              </span>
+              <button
+                type="button"
+                className="btn"
+                disabled={budgetSyncing}
+                onClick={() => syncBudget(month, { silent: false, forceDraft: true })}
+              >
+                {budgetSyncing ? "Syncing…" : "Sync now"}
+              </button>
+            </div>
+          </div>
+
+          {budgetSyncError && (
+            <div className="card" style={{ borderColor: "rgba(244, 63, 94, 0.45)", marginBottom: 12 }}>
+              <div style={{ fontSize: 12, color: "var(--danger, #f43f5e)" }}>{budgetSyncError}</div>
+            </div>
+          )}
+
           <div className="card">
             <div className="stat-label">
               Salary · {MONTHS[monthNum - 1]} {yearNum}
@@ -1851,7 +1938,10 @@ export default function App() {
                 style={{ maxWidth: 260 }}
                 placeholder="₹ Salary"
                 value={incomeDraft}
-                onChange={(e) => setIncomeDraft(cleanAmount(e.target.value))}
+                onChange={(e) => {
+                  incomeDraftDirtyRef.current = true;
+                  setIncomeDraft(cleanAmount(e.target.value));
+                }}
               />
               <button type="submit" className="btn gold">
                 Save
@@ -2162,7 +2252,9 @@ export default function App() {
 
           <div className="card" style={{ marginTop: 18 }}>
             <div className="section-top" style={{ marginBottom: 8 }}>
-              <span className="stat-label">Cross-Device Savings Activity (Additions &amp; Deletions)</span>
+              <span className="stat-label">
+                Cross-Device Savings Activity (Additions &amp; Deletions)
+              </span>
               {savingsActivity.length > 0 && (
                 <button
                   type="button"
@@ -2184,7 +2276,11 @@ export default function App() {
                     <tr key={ev.id}>
                       <td className="muted">{ev.time}</td>
                       <td>
-                        <strong style={{ color: ev.action === "deleted" ? "var(--danger, #f43f5e)" : "var(--gold)" }}>
+                        <strong
+                          style={{
+                            color: ev.action === "deleted" ? "var(--danger, #f43f5e)" : "var(--gold)",
+                          }}
+                        >
                           {ev.action === "deleted" ? "Deleted" : "Added"}
                         </strong>{" "}
                         · {ev.note} <span className="muted">({ev.date})</span>
