@@ -113,19 +113,69 @@ def ensure_tables(conn) -> None:
         )
         """
     )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS budgets (
-            month TEXT PRIMARY KEY,
-            salary REAL NOT NULL DEFAULT 0,
-            monthly_cap REAL NOT NULL DEFAULT 30000
+
+    existing_budgets = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='budgets'"
+    ).fetchone()
+
+    if existing_budgets:
+        cols_rows = conn.execute("PRAGMA table_info(budgets)").fetchall()
+        col_names = {r["name"] if hasattr(r, "keys") else r[1] for r in cols_rows}
+
+        if "month" not in col_names:
+            legacy_name = "budgets_legacy"
+            suffix = 1
+            while conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (legacy_name,),
+            ).fetchone():
+                suffix += 1
+                legacy_name = f"budgets_legacy_{suffix}"
+
+            conn.execute(f"ALTER TABLE budgets RENAME TO {legacy_name}")
+            conn.execute(
+                """
+                CREATE TABLE budgets (
+                    month TEXT PRIMARY KEY,
+                    salary REAL NOT NULL DEFAULT 0,
+                    monthly_cap REAL NOT NULL DEFAULT 30000
+                )
+                """
+            )
+
+            month_src = next(
+                (c for c in ("month_key", "ym", "period", "id") if c in col_names),
+                None,
+            )
+            salary_src = "salary" if "salary" in col_names else None
+            cap_src = "monthly_cap" if "monthly_cap" in col_names else None
+
+            if month_src and salary_src:
+                cap_expr = cap_src if cap_src else "30000"
+                conn.execute(
+                    f"""
+                    INSERT OR IGNORE INTO budgets (month, salary, monthly_cap)
+                    SELECT CAST({month_src} AS TEXT), COALESCE({salary_src}, 0), COALESCE({cap_expr}, 30000)
+                    FROM {legacy_name}
+                    WHERE {month_src} IS NOT NULL
+                    """
+                )
+        else:
+            if "monthly_cap" not in col_names:
+                conn.execute("ALTER TABLE budgets ADD COLUMN monthly_cap REAL NOT NULL DEFAULT 30000")
+    else:
+        conn.execute(
+            """
+            CREATE TABLE budgets (
+                month TEXT PRIMARY KEY,
+                salary REAL NOT NULL DEFAULT 0,
+                monthly_cap REAL NOT NULL DEFAULT 30000
+            )
+            """
         )
-        """
-    )
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(budgets)").fetchall()}
-    if "monthly_cap" not in cols:
-        conn.execute("ALTER TABLE budgets ADD COLUMN monthly_cap REAL NOT NULL DEFAULT 30000")
+
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_budgets_month ON budgets(month)")
+
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS budget_inflows (
