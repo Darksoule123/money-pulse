@@ -928,37 +928,39 @@ export default function App() {
     flash("Inflow removed");
   }
 
-  async function addSavingsEntry(e) {
-    e.preventDefault();
-    const val = Number(savForm.amount);
-    if (!val || val <= 0) return;
-    const payload = {
-      type: savForm.type,
-      amount: val,
-      note: savForm.note.trim() || (savForm.type === "in" ? "Deposit" : "Withdrawal"),
-      date: savForm.date,
-    };
-    setSavForm((p) => ({ ...p, amount: "", note: "" }));
+async function addSavingsEntry(e) {
+  e.preventDefault();
+  const val = Number(savForm.amount);
+  if (!val || val <= 0) return;
 
-    try {
-      const res = await fetch(`${API}/savings`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      if (res.ok) {
-        const row = await res.json();
-        setSavings((p) => [row, ...p]);
-        flash("Savings updated");
-        return;
-      }
-    } catch {
-      // Fallback below
+  const payload = {
+    type: savForm.type,
+    amount: Number(val.toFixed(2)),
+    note: savForm.note.trim() || (savForm.type === "in" ? "Deposit" : "Withdrawal"),
+    date: savForm.date,
+  };
+
+  try {
+    const res = await fetch(`${API}/savings`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+
+    if (!res.ok) {
+      const errText = await res.text();
+      flash(`Savings sync failed (${res.status}): ${errText.slice(0, 80)}`);
+      return;
     }
 
-    setSavings((p) => [{ id: `local-${Date.now()}`, ...payload }, ...p]);
-    flash("Savings saved locally");
+    const row = await res.json();
+    setSavings((p) => [row, ...p]);
+    setSavForm((p) => ({ ...p, amount: "", note: "" }));
+    flash("Savings synced");
+  } catch (err) {
+    flash(`Savings network error: ${err?.message || "check API URL"}`);
   }
+}
 
   async function removeSavingsEntry(id) {
     const idStr = String(id);
