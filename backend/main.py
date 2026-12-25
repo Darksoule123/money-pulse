@@ -1,7 +1,7 @@
 import calendar
 import hashlib
 import os
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Optional
 
 import httpx
@@ -34,6 +34,23 @@ INVESTMENT_CATS = {"stocks"}
 TIER_30K = 30000.0
 TIER_32K = 32000.0
 TIER_33_5K = 33500.0
+
+WEEKDAY_OFFSETS = {
+    "mon": 0,
+    "monday": 0,
+    "tue": 1,
+    "tuesday": 1,
+    "wed": 2,
+    "wednesday": 2,
+    "thu": 3,
+    "thursday": 3,
+    "fri": 4,
+    "friday": 4,
+    "sat": 5,
+    "saturday": 5,
+    "sun": 6,
+    "sunday": 6,
+}
 
 
 def get_telegram_config() -> tuple[str, str]:
@@ -272,6 +289,90 @@ def build_daily_breakdown_message(conn, ym: Optional[str] = None) -> tuple[str, 
     return "\n".join(lines), forecast["tier_name"]
 
 
+def _resolve_week_date(day_token: str, ref_date: Optional[date] = None) -> date:
+    ref = ref_date or date.today()
+    monday = ref - timedelta(days=ref.weekday())
+    offset = WEEKDAY_OFFSETS[day_token.strip().lower()]
+    return monday + timedelta(days=offset)
+
+
+def build_date_summary_message(conn, target_date: str) -> str:
+    rows = conn.execute(
+        """
+        SELECT description, category, expense_type, amount
+        FROM transactions
+        WHERE date = ?
+        ORDER BY id DESC
+        """,
+        (target_date,),
+    ).fetchall()
+
+    total = sum(float(r["amount"]) for r in rows)
+    var_total = sum(float(r["amount"]) for r in rows if r["expense_type"] == "variable")
+
+    lines = [
+        f"Money Pulse ({target_date})",
+        f"Total: ₹{total:,.0f} (Variable: ₹{var_total:,.0f})",
+    ]
+
+    if not rows:
+        lines.append("No transactions logged on this date.")
+        return "\n".join(lines)
+
+    by_cat: dict[str, float] = {}
+    for r in rows:
+        cat = (r["category"] or "Uncategorised").strip()
+        by_cat[cat] = by_cat.get(cat, 0.0) + float(r["amount"])
+
+    lines.append("")
+    lines.append("By category:")
+    for cat, amt in sorted(by_cat.items(), key=lambda x: x[1], reverse=True):
+        lines.append(f"• {cat}: ₹{amt:,.0f}")
+
+    lines.append("")
+    lines.append("Entries:")
+    for r in rows[:15]:
+        lines.append(f"• {r['description']} ({r['category']}): ₹{float(r['amount']):,.0f}")
+
+    return "\n".join(lines)
+
+
+def build_range_summary_message(conn, start_date: str, end_date: str) -> str:
+    rows = conn.execute(
+        """
+        SELECT date, description, category, expense_type, amount
+        FROM transactions
+        WHERE date BETWEEN ? AND ?
+        ORDER BY date DESC, id DESC
+        """,
+        (start_date, end_date),
+    ).fetchall()
+
+    total = sum(float(r["amount"]) for r in rows)
+    var_total = sum(float(r["amount"]) for r in rows if r["expense_type"] == "variable")
+
+    lines = [
+        f"Money Pulse ({start_date} to {end_date})",
+        f"Total: ₹{total:,.0f} (Variable: ₹{var_total:,.0f}) | {len(rows)} entries",
+    ]
+
+    if not rows:
+        lines.append("No transactions logged in this range.")
+        return "\n".join(lines)
+
+    by_cat: dict[str, float] = {}
+    for r in rows:
+        cat = (r["category"] or "Uncategorised").strip()
+        by_cat[cat] = by_cat.get(cat, 0.0) + float(r["amount"])
+
+    lines.append("")
+    lines.append("Where it went:")
+    for cat, amt in sorted(by_cat.items(), key=lambda x: x[1], reverse=True):
+        lines.append(f"• {cat}: ₹{amt:,.0f}")
+
+    return "\n".join(lines)
+
+
 @app.get("/health")
 def health():
     return {"status": "ok"}
@@ -401,7 +502,9 @@ async def telegram_webhook(payload: dict):
     if not msg:
         return {"ok": True}
 
-    if msg.lower() in ("/summary", "/today", "summary", "today"):
+    lowered = msg.lower()
+
+    if lowered in ("/summary", "/today", "summary", "today"):
         conn = get_conn()
         try:
             text, _ = build_daily_breakdown_message(conn)
@@ -410,10 +513,73 @@ async def telegram_webhook(payload: dict):
         await send_telegram(text, chat_id=chat_id)
         return {"ok": True}
 
+    date_str = None
+    if len(lowered) == 10 and lowered[4] == "-" and lowered[7] == "-":
+        date_str = lowered
+    elif lowered.startswith("/date "):
+        date_str = lowered.split(maxsplit=1)[1].strip()
+
+    if date_str:
+        try:
+            parsed_date = date.fromisoformat(date_str).isoformat()
+        except ValueError:
+            await send_telegram("Use YYYY-MM-DD, e.g. /date 2026-12-21", chat_id=chat_id)
+            return {"ok": True}
+        conn = get_conn()
+        try:
+            text = build_date_summary_message(conn, parsed_date)
+        finally:
+            conn.close()
+        await send_telegram(text, chat_id=chat_id)
+        return {"ok": True}
+
+    day_key = lowered.removeprefix("/day ").strip()
+    if day_key in WEEKDAY_OFFSETS:
+        target = _resolve_week_date(day_key).isoformat()
+        conn = get_conn()
+        try:
+            text = build_date_summary_message(conn, target)
+        finally:
+            conn.close()
+        await send_telegram(text, chat_id=chat_id)
+        return {"ok": True}
+
+    if lowered in ("/week", "week"):
+        today = date.today()
+        monday = (today - timedelta(days=today.weekday())).isoformat()
+        conn = get_conn()
+        try:
+            text = build_range_summary_message(conn, monday, today.isoformat())
+        finally:
+            conn.close()
+        await send_telegram(text, chat_id=chat_id)
+        return {"ok": True}
+
+    if lowered.startswith("/range "):
+        parts = lowered.split()
+        if len(parts) != 3:
+            await send_telegram("Use /range YYYY-MM-DD YYYY-MM-DD", chat_id=chat_id)
+            return {"ok": True}
+        try:
+            start_d = date.fromisoformat(parts[1]).isoformat()
+            end_d = date.fromisoformat(parts[2]).isoformat()
+        except ValueError:
+            await send_telegram("Invalid dates. Use YYYY-MM-DD YYYY-MM-DD", chat_id=chat_id)
+            return {"ok": True}
+        if start_d > end_d:
+            start_d, end_d = end_d, start_d
+        conn = get_conn()
+        try:
+            text = build_range_summary_message(conn, start_d, end_d)
+        finally:
+            conn.close()
+        await send_telegram(text, chat_id=chat_id)
+        return {"ok": True}
+
     parts = msg.split(maxsplit=2)
     if len(parts) < 3:
         await send_telegram(
-            "Format: <amount> <Category> <description> (e.g. 85 Food chai) or send /summary",
+            "Format: <amount> <Category> <description> (e.g. 85 Food chai) or send /summary, /week, /date YYYY-MM-DD, /range YYYY-MM-DD YYYY-MM-DD",
             chat_id=chat_id,
         )
         return {"ok": True}
