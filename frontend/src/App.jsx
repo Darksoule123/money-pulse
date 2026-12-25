@@ -417,6 +417,8 @@ function CategorySankeyDiagram({ income, extras, txs, savings, remaining }) {
   );
 }
 
+const WEEKDAY_LABELS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
 export default function App() {
   const [theme, setTheme] = useState(() => localStorage.getItem("mp_theme") || "dark");
   const [page, setPage] = useState("overview");
@@ -426,6 +428,9 @@ export default function App() {
   const month = `${yearNum}-${String(monthNum).padStart(2, "0")}`;
 
   const [data, setData] = useState(null);
+  const [analyticsData, setAnalyticsData] = useState(null);
+  const [analyticsLoading, setAnalyticsLoading] = useState(false);
+  const [analyticsError, setAnalyticsError] = useState("");
   const [apiTxs, setApiTxs] = useState([]);
   const [allTxs, setAllTxs] = useState([]);
   const [localTxs, setLocalTxs] = useState(() => {
@@ -622,6 +627,32 @@ export default function App() {
   useEffect(() => {
     loadBudgetAndSavings(month);
   }, [month]);
+
+  useEffect(() => {
+    if (page !== "analytics") return;
+    let cancelled = false;
+    setAnalyticsLoading(true);
+    setAnalyticsError("");
+
+    fetch(`${API}/analytics/overview?month=${encodeURIComponent(month)}`)
+      .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
+      .then((json) => {
+        if (!cancelled) {
+          setAnalyticsData(json);
+          setAnalyticsLoading(false);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setAnalyticsError(err.message || "Failed to load analytics");
+          setAnalyticsLoading(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [page, month]);
 
   const mergedTxs = useMemo(() => {
     const map = new Map();
@@ -1114,6 +1145,13 @@ export default function App() {
         </button>
         <button
           type="button"
+          className={`tab-btn ${page === "analytics" ? "active" : ""}`}
+          onClick={() => setPage("analytics")}
+        >
+          Analytics
+        </button>
+        <button
+          type="button"
           className={`tab-btn ${page === "entries" ? "active" : ""}`}
           onClick={() => setPage("entries")}
         >
@@ -1229,6 +1267,172 @@ export default function App() {
             />
           </section>
         </>
+      )}
+
+      {page === "analytics" && (
+        <section className="section" style={{ borderBottom: "none" }}>
+          <div className="section-top">
+            <h2>
+              Analytics · {MONTHS[monthNum - 1]} {yearNum}
+            </h2>
+            <span style={{ fontSize: 12, color: "var(--muted)" }}>
+              From /analytics/overview
+            </span>
+          </div>
+
+          {analyticsError && (
+            <div className="card" style={{ borderColor: "rgba(244, 63, 94, 0.45)", marginTop: 12 }}>
+              <div style={{ fontSize: 13, color: "var(--danger, #f43f5e)" }}>
+                Analytics unavailable: {analyticsError}
+              </div>
+            </div>
+          )}
+
+          {analyticsLoading && !analyticsData && (
+            <div style={{ fontSize: 13, color: "var(--muted)", padding: "18px 0" }}>
+              Loading analytics…
+            </div>
+          )}
+
+          {analyticsData && (
+            <div style={{ display: "grid", gap: 16, marginTop: 12 }}>
+              <div className="stat-grid" style={{ marginTop: 0 }}>
+                <div className="card">
+                  <div className="stat-label">Median Variable Ticket</div>
+                  <div className="stat-val gold">{fmt(analyticsData.median_variable_ticket)}</div>
+                </div>
+                <div className="card">
+                  <div className="stat-label">Best Zero-Spend Streak</div>
+                  <div className="stat-val">
+                    {analyticsData.zero_spend_streak_best_days ?? 0} days
+                  </div>
+                </div>
+                <div className="card">
+                  <div className="stat-label">Spike Alerts (≥2× median)</div>
+                  <div className="stat-val">{(analyticsData.anomalies || []).length}</div>
+                </div>
+                <div className="card">
+                  <div className="stat-label">Channels</div>
+                  <div style={{ fontSize: 13, marginTop: 8, fontWeight: 600 }}>
+                    {(analyticsData.sources || [])
+                      .map((s) => `${s.source}: ${s.count}`)
+                      .join(" · ") || "—"}
+                  </div>
+                </div>
+              </div>
+
+              <div className="card">
+                <div className="stat-label" style={{ marginBottom: 10 }}>
+                  Month-over-Month Category Deltas
+                </div>
+                {(analyticsData.category_deltas || []).length === 0 ? (
+                  <div style={{ fontSize: 12, color: "var(--muted)" }}>No category deltas yet.</div>
+                ) : (
+                  <table>
+                    <thead>
+                      <tr>
+                        <th style={{ textAlign: "left" }}>Category</th>
+                        <th style={{ textAlign: "left" }}>This Month</th>
+                        <th style={{ textAlign: "left" }}>Last Month</th>
+                        <th style={{ textAlign: "right" }}>Change</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(analyticsData.category_deltas || []).map((row) => {
+                        const delta = Number(row.delta || 0);
+                        return (
+                          <tr key={row.category}>
+                            <td>{row.category}</td>
+                            <td className="muted">{fmt(row.current)}</td>
+                            <td className="muted">{fmt(row.previous)}</td>
+                            <td className={`amt ${delta > 0 ? "over" : "gold"}`}>
+                              {delta >= 0 ? "+" : "−"}
+                              {fmt(Math.abs(delta))}
+                              {row.pct_change !== null && row.pct_change !== undefined
+                                ? ` (${row.pct_change}%)`
+                                : ""}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: 14 }}>
+                <div className="card">
+                  <div className="stat-label" style={{ marginBottom: 10 }}>
+                    Week-over-Week (Mon–Sun Variable)
+                  </div>
+                  {(analyticsData.wow_dow || []).length === 0 ? (
+                    <div style={{ fontSize: 12, color: "var(--muted)" }}>No weekly data yet.</div>
+                  ) : (
+                    <table>
+                      <tbody>
+                        {(analyticsData.wow_dow || []).map((d, idx) => (
+                          <tr key={d.label || idx}>
+                            <td>{d.label || WEEKDAY_LABELS[idx]}</td>
+                            <td className="amt">
+                              {fmt(d.current_week)} <span className="muted">vs {fmt(d.prior_week)}</span>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+
+                <div className="card">
+                  <div className="stat-label" style={{ marginBottom: 10 }}>
+                    Pareto Top Spends
+                  </div>
+                  {(analyticsData.pareto_top || []).length === 0 ? (
+                    <div style={{ fontSize: 12, color: "var(--muted)" }}>No Pareto entries yet.</div>
+                  ) : (
+                    <table>
+                      <tbody>
+                        {(analyticsData.pareto_top || []).slice(0, 8).map((p, idx) => (
+                          <tr key={`${p.description}-${idx}`}>
+                            <td>
+                              {p.description} <span className="cat">({p.category})</span>
+                            </td>
+                            <td className="amt">
+                              {fmt(p.amount)} <span className="muted">· {p.cum_pct}%</span>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              </div>
+
+              {(analyticsData.anomalies || []).length > 0 && (
+                <div className="card">
+                  <div className="stat-label" style={{ marginBottom: 10 }}>
+                    Spike Anomalies (≥2× Category Median)
+                  </div>
+                  <table>
+                    <tbody>
+                      {(analyticsData.anomalies || []).map((a) => (
+                        <tr key={a.id || `${a.date}-${a.description}`}>
+                          <td className="muted">{a.date}</td>
+                          <td>
+                            {a.description} <span className="cat">({a.category})</span>
+                          </td>
+                          <td className="amt over">
+                            {fmt(a.amount)} <span className="muted">· med {fmt(a.median)}</span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
       )}
 
       {page === "entries" && (
