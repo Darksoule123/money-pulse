@@ -25,8 +25,14 @@ const COMBINED_CAP_TARGET = 30000;
 const COMBINED_CAP_SOFT_MAX = 32000;
 const COMBINED_CAP_HARD_MAX = 33500;
 
-const fmt = (n) =>
-  `₹${Number(n || 0).toLocaleString("en-IN", { maximumFractionDigits: 0 })}`;
+const fmt = (n) => {
+  const num = Number(n || 0);
+  const rounded = Math.round(num * 100) / 100;
+  return `₹${rounded.toLocaleString("en-IN", {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 2,
+  })}`;
+};
 
 function todayISO() {
   return new Date().toISOString().slice(0, 10);
@@ -1036,6 +1042,7 @@ export default function App() {
     .reduce((a, s) => (s.type === "in" ? a + s.amount : a - s.amount), 0);
   const totalOut = totalCashOut;
   const leftToSpend = availableBudget - totalOut;
+  const projectedBalance = leftToSpend + savingsBalance;
 
   const calCells = useMemo(
     () => buildCalCells(yearNum, scope === "month" ? monthNum : calMonth),
@@ -1775,6 +1782,12 @@ export default function App() {
               <div className="stat-label">Left</div>
               <div className={`stat-val ${leftToSpend < 0 ? "over" : "gold"}`}>
                 {fmt(leftToSpend)}
+              </div>
+            </div>
+            <div className="card">
+              <div className="stat-label">Projected Balance (Left + Savings)</div>
+              <div className={`stat-val ${projectedBalance < 0 ? "over" : "gold"}`}>
+                {fmt(projectedBalance)}
               </div>
             </div>
           </div>
