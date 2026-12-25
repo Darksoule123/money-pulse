@@ -649,3 +649,40 @@ td.amt.over {
     grid-column: 1 / -1;
   }
 }
+
+@media (max-width: 640px) {
+  .head {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .head-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    overflow: hidden;
+    max-width: 100%;
+  }
+
+  .month-strip {
+    display: flex;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    gap: 4px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .month-strip::-webkit-scrollbar {
+    display: none;
+  }
+
+  .month-chip {
+    flex: 0 0 auto;
+    padding: 4px 8px;
+    font-size: 11px;
+  }
+}
