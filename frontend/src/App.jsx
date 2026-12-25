@@ -529,7 +529,7 @@ export default function App() {
     type: "Refund",
     amount: "",
     note: "",
-    originDate: "2026-09-15",
+    originDate: "2026-12-25",
   });
   const [extraCalOpen, setExtraCalOpen] = useState(false);
   const extraCalRef = useRef(null);
@@ -741,6 +741,10 @@ export default function App() {
     setScope("month");
     setListMode("ledger");
     setForm((p) => ({ ...p, date: clampDateToScope(p.date, yearNum, m, "month") }));
+    setExtraForm((p) => ({
+      ...p,
+      originDate: clampDateToScope(p.originDate, yearNum, m, "month"),
+    }));
   }
 
   function selectYear() {
@@ -751,6 +755,10 @@ export default function App() {
     const nextY = yearNum + delta;
     setYearNum(nextY);
     setForm((p) => ({ ...p, date: clampDateToScope(p.date, nextY, monthNum, scope) }));
+    setExtraForm((p) => ({
+      ...p,
+      originDate: clampDateToScope(p.originDate, nextY, monthNum, "month"),
+    }));
   }
 
   async function loadSummaryAndTxs(m = month, mode = listMode) {
@@ -1059,12 +1067,13 @@ export default function App() {
     e.preventDefault();
     const amt = Number(extraForm.amount);
     if (!amt || amt <= 0) return;
+    const txOriginDate = clampDateToScope(extraForm.originDate, yearNum, monthNum, "month");
     const payload = {
       month,
       type: extraForm.type,
       amount: amt,
       note: extraForm.note.trim() || extraForm.type,
-      origin_date: extraForm.originDate,
+      origin_date: txOriginDate,
     };
     setExtraForm((p) => ({ ...p, amount: "", note: "" }));
 
@@ -1294,10 +1303,10 @@ export default function App() {
     () => buildCalCells(yearNum, scope === "month" ? monthNum : calMonth),
     [yearNum, monthNum, calMonth, scope]
   );
-  const extraCalCells = useMemo(() => {
-    const [ey, em] = (extraForm.originDate || "2026-09-15").split("-").map(Number);
-    return buildCalCells(ey || yearNum, em || 9);
-  }, [extraForm.originDate, yearNum]);
+  const extraCalCells = useMemo(
+    () => buildCalCells(yearNum, monthNum),
+    [yearNum, monthNum]
+  );
   const savCal = useMemo(() => {
     const [sy, sm] = (savForm.date || todayISO()).split("-").map(Number);
     return {
@@ -1982,12 +1991,25 @@ export default function App() {
                 <button
                   type="button"
                   className={`date-btn ${extraCalOpen ? "open" : ""}`}
-                  onClick={() => setExtraCalOpen((v) => !v)}
+                  onClick={() => {
+                    setExtraForm((p) => ({
+                      ...p,
+                      originDate: clampDateToScope(p.originDate, yearNum, monthNum, "month"),
+                    }));
+                    setExtraCalOpen((v) => !v);
+                  }}
                 >
                   {formatShortDate(extraForm.originDate)}
                 </button>
                 {extraCalOpen && (
                   <div className="popover">
+                    <div className="pop-head">
+                      <span />
+                      <span>
+                        {MONTHS[monthNum - 1]} {yearNum}
+                      </span>
+                      <span />
+                    </div>
                     <div className="cal-grid">
                       {DOW.map((d) => (
                         <div key={d} className="cal-dow">

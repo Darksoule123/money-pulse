@@ -1,6 +1,8 @@
 import calendar
 import hashlib
 import os
+import re
+import sqlite3
 from datetime import date, datetime, timedelta
 from typing import Optional
 
@@ -45,6 +47,8 @@ WEEKDAY_OFFSETS = {
     "sat": 5, "saturday": 5,
     "sun": 6, "sunday": 6,
 }
+
+YM_RE = re.compile(r"^\d{4}-\d{2}$")
 
 
 def get_telegram_config() -> tuple[str, str]:
@@ -118,6 +122,10 @@ def ensure_tables(conn) -> None:
         )
         """
     )
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(budgets)").fetchall()}
+    if "monthly_cap" not in cols:
+        conn.execute("ALTER TABLE budgets ADD COLUMN monthly_cap REAL NOT NULL DEFAULT 30000")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_budgets_month ON budgets(month)")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS budget_inflows (
@@ -430,6 +438,8 @@ def delete_transaction(tx_id: int):
 
 @app.get("/budget/{ym}")
 def get_budget(ym: str):
+    if not YM_RE.match(ym):
+        raise HTTPException(status_code=400, detail="Invalid month format; expected YYYY-MM")
     conn = get_conn()
     try:
         ensure_tables(conn)
@@ -443,16 +453,22 @@ def get_budget(ym: str):
         ]
         return {
             "month": ym,
-            "salary": float(row["salary"]) if row else 0.0,
-            "monthly_cap": float(row["monthly_cap"]) if row else TIER_30K,
+            "salary": float(row["salary"]) if row and row["salary"] is not None else 0.0,
+            "monthly_cap": float(row["monthly_cap"]) if row and row["monthly_cap"] is not None else TIER_30K,
             "extras": extras,
         }
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=500, detail=f"Budget read error: {exc}") from exc
     finally:
         conn.close()
 
 
 @app.put("/budget/{ym}")
 def put_budget(ym: str, payload: BudgetPut):
+    if not YM_RE.match(ym):
+        raise HTTPException(status_code=400, detail="Invalid month format; expected YYYY-MM")
+    salary = float(payload.salary or 0.0)
+    monthly_cap = float(payload.monthly_cap or TIER_30K)
     conn = get_conn()
     try:
         ensure_tables(conn)
@@ -461,10 +477,13 @@ def put_budget(ym: str, payload: BudgetPut):
             INSERT INTO budgets (month, salary, monthly_cap) VALUES (?, ?, ?)
             ON CONFLICT(month) DO UPDATE SET salary = excluded.salary, monthly_cap = excluded.monthly_cap
             """,
-            (ym, payload.salary, payload.monthly_cap),
+            (ym, salary, monthly_cap),
         )
         conn.commit()
-        return {"status": "saved", "month": ym, "salary": payload.salary}
+        return {"status": "saved", "month": ym, "salary": salary, "monthly_cap": monthly_cap}
+    except sqlite3.Error as exc:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=f"Budget write error: {exc}") from exc
     finally:
         conn.close()
 
