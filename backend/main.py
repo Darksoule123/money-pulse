@@ -31,9 +31,9 @@ app.add_middleware(
 FIXED_CATS = {"rent", "health insurance"}
 INVESTMENT_CATS = {"stocks"}
 
-COMBINED_TARGET = 30000.0
-COMBINED_SOFT_LIMIT = 32000.0
-COMBINED_HARD_CEILING = 33500.0
+TIER_30K = 30000.0
+TIER_32K = 32000.0
+TIER_33_5K = 33500.0
 
 
 def get_telegram_config() -> tuple[str, str]:
@@ -71,6 +71,56 @@ async def send_telegram(text: str, chat_id: Optional[str] = None) -> bool:
         return resp.status_code == 200
 
 
+def ensure_tier_alerts_table(conn) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS telegram_tier_alerts (
+            month_key TEXT NOT NULL,
+            tier TEXT NOT NULL,
+            sent_at TEXT NOT NULL,
+            PRIMARY KEY (month_key, tier)
+        )
+        """
+    )
+    conn.commit()
+
+
+def compute_tiered_caps(rent_spent: float, variable_spent: float):
+    combined = rent_spent + variable_spent
+    cap_30k = max(TIER_30K - rent_spent, 0.0)
+    cap_32k = max(TIER_32K - rent_spent, 0.0)
+    cap_33_5k = max(TIER_33_5K - rent_spent, 0.0)
+
+    if combined >= TIER_33_5K:
+        tier_name = "33.5k_reached"
+        active_combined_target = TIER_33_5K
+        active_var_cap = cap_33_5k
+    elif combined >= TIER_32K:
+        tier_name = "32k_reached"
+        active_combined_target = TIER_33_5K
+        active_var_cap = cap_33_5k
+    elif combined >= TIER_30K:
+        tier_name = "30k_reached"
+        active_combined_target = TIER_32K
+        active_var_cap = cap_32k
+    else:
+        tier_name = "under_30k"
+        active_combined_target = TIER_30K
+        active_var_cap = cap_30k
+
+    return {
+        "rent_spent": round(rent_spent, 2),
+        "combined_rent_variable": round(combined, 2),
+        "tier_name": tier_name,
+        "active_combined_target": active_combined_target,
+        "var_cap_30k": round(cap_30k, 2),
+        "var_cap_32k": round(cap_32k, 2),
+        "var_cap_33_5k": round(cap_33_5k, 2),
+        "active_var_cap": round(active_var_cap, 2),
+        "remaining_active_var": round(active_var_cap - variable_spent, 2),
+    }
+
+
 def compute_forecast(conn, ym: str):
     year, month = map(int, ym.split("-"))
     days_in_month = calendar.monthrange(year, month)[1]
@@ -95,17 +145,18 @@ def compute_forecast(conn, ym: str):
     variable_spent = sum(r["total"] for r in rows if r["expense_type"] == "variable")
     fixed_spent = sum(r["total"] for r in rows if r["expense_type"] == "fixed")
     investment_spent = sum(r["total"] for r in rows if r["expense_type"] == "investment")
+    rent_spent = sum(
+        r["total"] for r in rows if (r["category"] or "").strip().lower() == "rent"
+    )
 
     daily_rate = variable_spent / days_elapsed
     projected_variable = round(daily_rate * days_in_month, 2)
 
-    cap_row = conn.execute(
-        "SELECT monthly_cap FROM budgets WHERE category = 'TOTAL_VARIABLE'"
-    ).fetchone()
-    monthly_cap = cap_row["monthly_cap"] if cap_row else 18000.0
+    tiers = compute_tiered_caps(rent_spent, variable_spent)
+    active_cap = tiers["active_var_cap"]
 
     remaining_days = max(days_in_month - days_elapsed, 0)
-    remaining_cap = max(monthly_cap - variable_spent, 0.0)
+    remaining_cap = max(active_cap - variable_spent, 0.0)
     safe_daily = round(remaining_cap / remaining_days, 2) if remaining_days else 0.0
 
     return {
@@ -114,13 +165,59 @@ def compute_forecast(conn, ym: str):
         "fixed_spent": round(fixed_spent, 2),
         "investment_spent": round(investment_spent, 2),
         "total_cash_out": round(variable_spent + fixed_spent + investment_spent, 2),
-        "monthly_cap": monthly_cap,
+        "monthly_cap": active_cap,
         "projected_variable": projected_variable,
         "days_elapsed": days_elapsed,
         "days_in_month": days_in_month,
+        "remaining_days": remaining_days,
         "safe_daily_spend": safe_daily,
-        "pct_of_cap": round((variable_spent / monthly_cap) * 100, 1) if monthly_cap else 0.0,
+        "pct_of_cap": round((variable_spent / active_cap) * 100, 1) if active_cap else 0.0,
+        **tiers,
     }
+
+
+async def send_new_tier_alerts(conn, ym: str, forecast: dict, chat_id: Optional[str] = None) -> list[str]:
+    ensure_tier_alerts_table(conn)
+    combined = forecast["combined_rent_variable"]
+    sent_tiers: list[str] = []
+
+    thresholds = [
+        (
+            "30k",
+            TIER_30K,
+            f"You're out of ₹30k (Rent + Variable: ₹{combined:,.0f}). Be careful with spends — variable cap is now ₹{forecast['var_cap_32k']:,.0f} (Rent - ₹32k).",
+        ),
+        (
+            "32k",
+            TIER_32K,
+            f"₹32k combined limit is gone too (Rent + Variable: ₹{combined:,.0f}). Variable cap is now ₹{forecast['var_cap_33_5k']:,.0f} (Rent - ₹33.5k).",
+        ),
+        (
+            "33.5k",
+            TIER_33_5K,
+            f"Hard ceiling hit: ₹33.5k combined limit crossed (Rent + Variable: ₹{combined:,.0f}). No extra buffer left.",
+        ),
+    ]
+
+    for tier_key, cutoff, message in thresholds:
+        if combined < cutoff:
+            continue
+        already = conn.execute(
+            "SELECT 1 FROM telegram_tier_alerts WHERE month_key = ? AND tier = ?",
+            (ym, tier_key),
+        ).fetchone()
+        if already:
+            continue
+        ok = await send_telegram(message, chat_id=chat_id)
+        if ok:
+            conn.execute(
+                "INSERT INTO telegram_tier_alerts (month_key, tier, sent_at) VALUES (?, ?, ?)",
+                (ym, tier_key, datetime.utcnow().isoformat()),
+            )
+            conn.commit()
+            sent_tiers.append(tier_key)
+
+    return sent_tiers
 
 
 def build_daily_breakdown_message(conn, ym: Optional[str] = None) -> tuple[str, str]:
@@ -137,7 +234,6 @@ def build_daily_breakdown_message(conn, ym: Optional[str] = None) -> tuple[str, 
         """,
         (today_str,),
     ).fetchall()
-
     today_total = sum(float(r["amount"]) for r in today_rows)
 
     cat_rows = conn.execute(
@@ -153,23 +249,11 @@ def build_daily_breakdown_message(conn, ym: Optional[str] = None) -> tuple[str, 
         (ym,),
     ).fetchall()
 
-    rent_row = conn.execute(
-        """
-        SELECT COALESCE(SUM(amount), 0) AS total
-        FROM transactions
-        WHERE substr(date, 1, 7) = ? AND LOWER(TRIM(category)) = 'rent'
-        """,
-        (ym,),
-    ).fetchone()
-    rent_spent = float(rent_row["total"] if rent_row else 0.0)
-    combined_rent_var = rent_spent + forecast["variable_spent"]
-    dynamic_var_cap = max(COMBINED_TARGET - rent_spent, 0.0)
-
     lines = [
         f"Money Pulse Summary ({ym})",
         f"Today ({today_str}): ₹{today_total:,.0f}",
-        f"Variable: ₹{forecast['variable_spent']:,.0f} / ₹{forecast['monthly_cap']:,.0f} ({forecast['pct_of_cap']}%)",
-        f"Rent + Variable: ₹{combined_rent_var:,.0f} (Dynamic var cap: ₹{dynamic_var_cap:,.0f})",
+        f"Variable: ₹{forecast['variable_spent']:,.0f} / ₹{forecast['active_var_cap']:,.0f} ({forecast['pct_of_cap']}%)",
+        f"Rent + Variable: ₹{forecast['combined_rent_variable']:,.0f} (Next target: ₹{forecast['active_combined_target']:,.0f})",
         f"Safe daily left: ₹{forecast['safe_daily_spend']:,.0f}/day | Projected var: ₹{forecast['projected_variable']:,.0f}",
     ]
 
@@ -185,27 +269,7 @@ def build_daily_breakdown_message(conn, ym: Optional[str] = None) -> tuple[str, 
         for r in cat_rows:
             lines.append(f"• {r['category']}: ₹{float(r['total']):,.0f} ({r['tx_count']})")
 
-    alert_level = "none"
-    if combined_rent_var >= COMBINED_HARD_CEILING:
-        alert_level = "hard"
-        lines.append("")
-        lines.append(
-            f"ALERT: You crossed the ₹{COMBINED_HARD_CEILING:,.0f} hard ceiling (₹{combined_rent_var:,.0f})."
-        )
-    elif combined_rent_var >= COMBINED_SOFT_LIMIT:
-        alert_level = "soft"
-        lines.append("")
-        lines.append(
-            f"Heads up: You're close to your limit (₹{combined_rent_var:,.0f} vs ₹{COMBINED_SOFT_LIMIT:,.0f} soft limit)."
-        )
-    elif forecast["pct_of_cap"] >= 80:
-        alert_level = "var_80"
-        lines.append("")
-        lines.append(
-            f"Heads up: You're at {forecast['pct_of_cap']}% of your ₹{forecast['monthly_cap']:,.0f} variable cap."
-        )
-
-    return "\n".join(lines), alert_level
+    return "\n".join(lines), forecast["tier_name"]
 
 
 @app.get("/health")
@@ -324,29 +388,9 @@ async def create_transaction(tx: TxCreate):
     )
     conn.commit()
     forecast = compute_forecast(conn, ym)
-
-    budget_row = conn.execute(
-        "SELECT monthly_cap, alert_80_sent_month, alert_forecast_sent_month FROM budgets WHERE category = 'TOTAL_VARIABLE'"
-    ).fetchone()
-
-    if budget_row and exp_type == "variable":
-        cap = budget_row["monthly_cap"]
-        ratio = forecast["variable_spent"] / cap if cap else 0
-        if ratio >= 0.8 and budget_row["alert_80_sent_month"] != ym:
-            await send_telegram(
-                f"Money Pulse: You're close to your limit — variable spend hit {round(ratio*100)}% of ₹{cap:,.0f} cap in {ym} (₹{forecast['variable_spent']:,.0f} spent, ₹{forecast['safe_daily_spend']:,.0f}/day safe left)."
-            )
-            conn.execute("UPDATE budgets SET alert_80_sent_month = ? WHERE category = 'TOTAL_VARIABLE'", (ym,))
-            conn.commit()
-        elif forecast["projected_variable"] > cap and budget_row["alert_forecast_sent_month"] != ym:
-            await send_telegram(
-                f"Money Pulse Forecast Alert: At current pace, {ym} variable spend is projected at ₹{forecast['projected_variable']:,.0f} vs ₹{cap:,.0f} cap."
-            )
-            conn.execute("UPDATE budgets SET alert_forecast_sent_month = ? WHERE category = 'TOTAL_VARIABLE'", (ym,))
-            conn.commit()
-
+    sent_tiers = await send_new_tier_alerts(conn, ym, forecast)
     conn.close()
-    return {"status": "saved", "forecast": forecast}
+    return {"status": "saved", "forecast": forecast, "alerts_sent": sent_tiers}
 
 
 @app.post("/telegram/webhook")
@@ -366,7 +410,6 @@ async def telegram_webhook(payload: dict):
         await send_telegram(text, chat_id=chat_id)
         return {"ok": True}
 
-    # Expected format: "<amount> <Category> <description...>" e.g. "85 Food chai and samosa"
     parts = msg.split(maxsplit=2)
     if len(parts) < 3:
         await send_telegram(
@@ -385,7 +428,7 @@ async def telegram_webhook(payload: dict):
     )
     f = res["forecast"]
     await send_telegram(
-        f"Logged ₹{amt:,.0f} ({parts[1]}). {f['month']} variable: ₹{f['variable_spent']:,.0f} | Projected: ₹{f['projected_variable']:,.0f}",
+        f"Logged ₹{amt:,.0f} ({parts[1]}). Variable: ₹{f['variable_spent']:,.0f} / ₹{f['active_var_cap']:,.0f} | Safe daily: ₹{f['safe_daily_spend']:,.0f}",
         chat_id=chat_id,
     )
     return {"ok": True}
@@ -399,9 +442,12 @@ async def telegram_daily_summary(x_cron_secret: Optional[str] = Header(default=N
 
     conn = get_conn()
     try:
-        text, alert_level = build_daily_breakdown_message(conn)
+        ym = datetime.now().strftime("%Y-%m")
+        forecast = compute_forecast(conn, ym)
+        text, tier_name = build_daily_breakdown_message(conn, ym)
+        sent = await send_telegram(text)
+        alerts_sent = await send_new_tier_alerts(conn, ym, forecast)
     finally:
         conn.close()
 
-    sent = await send_telegram(text)
-    return {"sent": sent, "alert_level": alert_level}
+    return {"sent": sent, "tier_name": tier_name, "alerts_sent": alerts_sent}
