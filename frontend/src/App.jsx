@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 const API = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
 
@@ -112,6 +112,25 @@ function classifyType(category) {
   if (k === "rent" || k === "health insurance") return "fixed";
   if (k === "stocks") return "investment";
   return "variable";
+}
+
+function normalizeSavingsList(raw) {
+  const list = Array.isArray(raw)
+    ? raw
+    : raw?.entries || raw?.items || raw?.savings || raw?.data || [];
+  if (!Array.isArray(list)) return [];
+  return list
+    .map((e) => ({
+      id: e.id,
+      type: e.type === "out" ? "out" : "in",
+      amount: Number(e.amount) || 0,
+      note: e.note || (e.type === "out" ? "Withdrawal" : "Deposit"),
+      date: String(e.date || todayISO()).slice(0, 10),
+    }))
+    .sort(
+      (a, b) =>
+        (b.date || "").localeCompare(a.date || "") || Number(b.id || 0) - Number(a.id || 0)
+    );
 }
 
 function MonthlyLineChart({ series, activeMonth, onSelectMonth }) {
@@ -459,6 +478,18 @@ export default function App() {
   const [toast, setToast] = useState("");
   const [editing, setEditing] = useState(null);
 
+  // Cross-device savings sync state & activity feed
+  const [savingsSyncing, setSavingsSyncing] = useState(false);
+  const [savingsSyncError, setSavingsSyncError] = useState("");
+  const [lastSavingsSyncAt, setLastSavingsSyncAt] = useState("");
+  const [savingsActivity, setSavingsActivity] = useState(() => {
+    try {
+      return JSON.parse(localStorage.getItem("mp_savings_activity") || "[]");
+    } catch {
+      return [];
+    }
+  });
+
   const [form, setForm] = useState({
     amount: "",
     category: "Food",
@@ -499,7 +530,7 @@ export default function App() {
 
   const [savings, setSavings] = useState(() => {
     try {
-      return JSON.parse(localStorage.getItem("mp_savings") || "[]");
+      return normalizeSavingsList(JSON.parse(localStorage.getItem("mp_savings") || "[]"));
     } catch {
       return [];
     }
@@ -532,6 +563,9 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem("mp_savings", JSON.stringify(savings));
   }, [savings]);
+  useEffect(() => {
+    localStorage.setItem("mp_savings_activity", JSON.stringify(savingsActivity.slice(0, 25)));
+  }, [savingsActivity]);
 
   useEffect(() => {
     function onDoc(e) {
@@ -546,8 +580,93 @@ export default function App() {
 
   function flash(msg) {
     setToast(msg);
-    setTimeout(() => setToast(""), 2400);
+    setTimeout(() => setToast(""), 2600);
   }
+
+  const recordSavingsDiff = useCallback((prevList, nextList, sourceLabel = "sync") => {
+    const prevMap = new Map(prevList.map((item) => [String(item.id), item]));
+    const nextMap = new Map(nextList.map((item) => [String(item.id), item]));
+    const events = [];
+    const ts = new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" });
+
+    nextMap.forEach((item, key) => {
+      if (!prevMap.has(key)) {
+        events.push({
+          id: `add-${key}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          action: "added",
+          type: item.type,
+          amount: item.amount,
+          note: item.note,
+          date: item.date,
+          time: ts,
+          source: sourceLabel,
+        });
+      }
+    });
+
+    prevMap.forEach((item, key) => {
+      if (!nextMap.has(key)) {
+        events.push({
+          id: `del-${key}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          action: "deleted",
+          type: item.type,
+          amount: item.amount,
+          note: item.note,
+          date: item.date,
+          time: ts,
+          source: sourceLabel,
+        });
+      }
+    });
+
+    if (events.length) {
+      setSavingsActivity((prev) => [...events, ...prev].slice(0, 25));
+    }
+    return events;
+  }, []);
+
+  const syncSavings = useCallback(
+    async ({ silent = false, sourceLabel = "remote" } = {}) => {
+      if (!silent) setSavingsSyncing(true);
+      try {
+        const res = await fetch(`${API}/savings`, { cache: "no-store" });
+        if (!res.ok) {
+          const errText = await res.text();
+          const msg = `GET /savings ${res.status}: ${errText.slice(0, 80)}`;
+          setSavingsSyncError(msg);
+          if (!silent) flash(msg);
+          return null;
+        }
+        const raw = await res.json();
+        const normalized = normalizeSavingsList(raw);
+        let diffEvents = [];
+        setSavings((prev) => {
+          diffEvents = recordSavingsDiff(prev, normalized, sourceLabel);
+          return normalized;
+        });
+        setSavingsSyncError("");
+        setLastSavingsSyncAt(
+          new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", second: "2-digit" })
+        );
+        if (!silent) {
+          flash(
+            diffEvents.length
+              ? `Synced (${diffEvents.length} change${diffEvents.length > 1 ? "s" : ""})`
+              : "Savings up to date"
+          );
+        }
+        return normalized;
+      } catch (err) {
+        const msg = `Savings sync error: ${err?.message || "offline"}`;
+        setSavingsSyncError(msg);
+        if (!silent) flash(msg);
+        return null;
+      } finally {
+        if (!silent) setSavingsSyncing(false);
+      }
+    },
+    [recordSavingsDiff]
+  );
 
   function selectMonth(m) {
     setMonthNum(m);
@@ -574,9 +693,9 @@ export default function App() {
         : `${API}/transactions?month=${m}&limit=500`;
     try {
       const [s, t, all] = await Promise.all([
-        fetch(`${API}/summary?month=${m}`),
-        fetch(txUrl),
-        fetch(`${API}/transactions?limit=500`),
+        fetch(`${API}/summary?month=${m}`, { cache: "no-store" }),
+        fetch(txUrl, { cache: "no-store" }),
+        fetch(`${API}/transactions?limit=500`, { cache: "no-store" }),
       ]);
       if (s.ok) setData(await s.json());
       if (t.ok) setApiTxs(await t.json());
@@ -588,10 +707,7 @@ export default function App() {
 
   async function loadBudgetAndSavings(m = month) {
     try {
-      const [bRes, sRes] = await Promise.all([
-        fetch(`${API}/budget/${m}`),
-        fetch(`${API}/savings`),
-      ]);
+      const bRes = await fetch(`${API}/budget/${m}`, { cache: "no-store" });
       if (bRes.ok) {
         const b = await bRes.json();
         setIncomes((p) => ({ ...p, [m]: b.salary ?? 0 }));
@@ -609,21 +725,10 @@ export default function App() {
       } else {
         setIncomeDraft(incomes[m] ? String(incomes[m]) : "");
       }
-      if (sRes.ok) {
-        const s = await sRes.json();
-        setSavings(
-          (s.entries || []).map((e) => ({
-            id: e.id,
-            type: e.type,
-            amount: e.amount,
-            note: e.note,
-            date: e.date,
-          }))
-        );
-      }
     } catch {
       setIncomeDraft(incomes[m] ? String(incomes[m]) : "");
     }
+    await syncSavings({ silent: true, sourceLabel: "load" });
   }
 
   useEffect(() => {
@@ -634,13 +739,40 @@ export default function App() {
     loadBudgetAndSavings(month);
   }, [month]);
 
+  // Cross-device savings sync on focus, tab visibility, and while on Savings tab
+  useEffect(() => {
+    function onFocus() {
+      syncSavings({ silent: true, sourceLabel: "focus" });
+    }
+    function onVisibility() {
+      if (document.visibilityState === "visible") {
+        syncSavings({ silent: true, sourceLabel: "visible" });
+      }
+    }
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibility);
+
+    let intervalId = null;
+    if (page === "savings") {
+      intervalId = setInterval(() => {
+        syncSavings({ silent: true, sourceLabel: "poll" });
+      }, 12000);
+    }
+
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
+      if (intervalId) clearInterval(intervalId);
+    };
+  }, [page, syncSavings]);
+
   useEffect(() => {
     if (page !== "analytics") return;
     let cancelled = false;
     setAnalyticsLoading(true);
     setAnalyticsError("");
 
-    fetch(`${API}/analytics/overview?month=${encodeURIComponent(month)}`)
+    fetch(`${API}/analytics/overview?month=${encodeURIComponent(month)}`, { cache: "no-store" })
       .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
       .then((json) => {
         if (!cancelled) {
@@ -928,51 +1060,113 @@ export default function App() {
     flash("Inflow removed");
   }
 
-async function addSavingsEntry(e) {
-  e.preventDefault();
-  const val = Number(savForm.amount);
-  if (!val || val <= 0) return;
+  async function addSavingsEntry(e) {
+    e.preventDefault();
+    const val = Number(savForm.amount);
+    if (!val || val <= 0) return;
 
-  const payload = {
-    type: savForm.type,
-    amount: Number(val.toFixed(2)),
-    note: savForm.note.trim() || (savForm.type === "in" ? "Deposit" : "Withdrawal"),
-    date: savForm.date,
-  };
+    const payload = {
+      type: savForm.type,
+      amount: Number(val.toFixed(2)),
+      note: savForm.note.trim() || (savForm.type === "in" ? "Deposit" : "Withdrawal"),
+      date: savForm.date,
+    };
 
-  try {
-    const res = await fetch(`${API}/savings`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
+    try {
+      const res = await fetch(`${API}/savings`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
 
-    if (!res.ok) {
-      const errText = await res.text();
-      flash(`Savings sync failed (${res.status}): ${errText.slice(0, 80)}`);
-      return;
+      if (!res.ok) {
+        const errText = await res.text();
+        const msg = `Savings sync failed (${res.status}): ${errText.slice(0, 80)}`;
+        setSavingsSyncError(msg);
+        flash(msg);
+        return;
+      }
+
+      const created = await res.json();
+      const createdEntry = {
+        id: created?.id ?? `srv-${Date.now()}`,
+        type: created?.type === "out" ? "out" : payload.type,
+        amount: Number(created?.amount ?? payload.amount),
+        note: created?.note || payload.note,
+        date: String(created?.date || payload.date).slice(0, 10),
+      };
+
+      const ts = new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" });
+      setSavingsActivity((prev) => [
+        {
+          id: `local-add-${createdEntry.id}-${Date.now()}`,
+          action: "added",
+          type: createdEntry.type,
+          amount: createdEntry.amount,
+          note: createdEntry.note,
+          date: createdEntry.date,
+          time: ts,
+          source: "this-device",
+        },
+        ...prev.slice(0, 24),
+      ]);
+
+      setSavForm((p) => ({ ...p, amount: "", note: "" }));
+      setSavingsSyncError("");
+      await syncSavings({ silent: true, sourceLabel: "post-verify" });
+      flash("Savings synced");
+    } catch (err) {
+      const msg = `Savings network error: ${err?.message || "check API URL"}`;
+      setSavingsSyncError(msg);
+      flash(msg);
     }
-
-    const row = await res.json();
-    setSavings((p) => [row, ...p]);
-    setSavForm((p) => ({ ...p, amount: "", note: "" }));
-    flash("Savings synced");
-  } catch (err) {
-    flash(`Savings network error: ${err?.message || "check API URL"}`);
   }
-}
 
   async function removeSavingsEntry(id) {
     const idStr = String(id);
+    const target = savings.find((x) => String(x.id) === idStr);
+
     if (!idStr.startsWith("local-")) {
       try {
-        await fetch(`${API}/savings/${id}`, { method: "DELETE" });
-      } catch {
-        // Ignore offline error
+        const res = await fetch(`${API}/savings/${id}`, { method: "DELETE" });
+        if (!res.ok) {
+          const errText = await res.text();
+          const msg = `Delete failed (${res.status}): ${errText.slice(0, 80)}`;
+          setSavingsSyncError(msg);
+          flash(msg);
+          return;
+        }
+      } catch (err) {
+        const msg = `Delete network error: ${err?.message || "check API URL"}`;
+        setSavingsSyncError(msg);
+        flash(msg);
+        return;
       }
     }
+
+    if (target) {
+      const ts = new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" });
+      setSavingsActivity((prev) => [
+        {
+          id: `local-del-${idStr}-${Date.now()}`,
+          action: "deleted",
+          type: target.type,
+          amount: target.amount,
+          note: target.note,
+          date: target.date,
+          time: ts,
+          source: "this-device",
+        },
+        ...prev.slice(0, 24),
+      ]);
+    }
+
     setSavings((p) => p.filter((x) => String(x.id) !== idStr));
-    flash("Removed");
+    setSavingsSyncError("");
+    if (!idStr.startsWith("local-")) {
+      await syncSavings({ silent: true, sourceLabel: "delete-verify" });
+    }
+    flash("Savings deleted & synced");
   }
 
   const f = data?.forecast;
@@ -1021,7 +1215,6 @@ async function addSavingsEntry(e) {
     [monthTxList]
   );
 
-  // Rent + Variable cap: 30k target, 32k soft watch, 33.5k hard max.
   const varCapTarget = Math.max(0, COMBINED_CAP_TARGET - rentSpent);
   const varCapSoft = Math.max(0, COMBINED_CAP_SOFT_MAX - rentSpent);
   const varCapHard = Math.max(0, COMBINED_CAP_HARD_MAX - rentSpent);
@@ -1039,9 +1232,6 @@ async function addSavingsEntry(e) {
     (a, s) => (s.type === "in" ? a + s.amount : a - s.amount),
     0
   );
-  const monthSavingsNet = savings
-    .filter((s) => s.date.startsWith(month))
-    .reduce((a, s) => (s.type === "in" ? a + s.amount : a - s.amount), 0);
   const totalOut = totalCashOut;
   const leftToSpend = availableBudget - totalOut;
   const projectedBalance = leftToSpend + savingsBalance;
@@ -1176,7 +1366,10 @@ async function addSavingsEntry(e) {
         <button
           type="button"
           className={`tab-btn ${page === "savings" ? "active" : ""}`}
-          onClick={() => setPage("savings")}
+          onClick={() => {
+            setPage("savings");
+            syncSavings({ silent: true, sourceLabel: "tab" });
+          }}
         >
           Savings · {fmt(savingsBalance)}
         </button>
@@ -1798,6 +1991,29 @@ async function addSavingsEntry(e) {
 
       {page === "savings" && (
         <section className="section" style={{ borderBottom: "none" }}>
+          <div className="section-top" style={{ marginBottom: 12 }}>
+            <h2>Savings · Cross-device sync</h2>
+            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <span style={{ fontSize: 12, color: "var(--muted)" }}>
+                {lastSavingsSyncAt ? `Last synced ${lastSavingsSyncAt}` : "Not synced yet"}
+              </span>
+              <button
+                type="button"
+                className="btn"
+                disabled={savingsSyncing}
+                onClick={() => syncSavings({ silent: false, sourceLabel: "manual" })}
+              >
+                {savingsSyncing ? "Syncing…" : "Sync now"}
+              </button>
+            </div>
+          </div>
+
+          {savingsSyncError && (
+            <div className="card" style={{ borderColor: "rgba(244, 63, 94, 0.45)", marginBottom: 12 }}>
+              <div style={{ fontSize: 12, color: "var(--danger, #f43f5e)" }}>{savingsSyncError}</div>
+            </div>
+          )}
+
           <div className="stat-grid" style={{ marginTop: 0 }}>
             <div className="card">
               <div className="stat-label">Savings Balance</div>
@@ -1943,6 +2159,49 @@ async function addSavingsEntry(e) {
               ))}
             </tbody>
           </table>
+
+          <div className="card" style={{ marginTop: 18 }}>
+            <div className="section-top" style={{ marginBottom: 8 }}>
+              <span className="stat-label">Cross-Device Savings Activity (Additions &amp; Deletions)</span>
+              {savingsActivity.length > 0 && (
+                <button
+                  type="button"
+                  className="mini-action"
+                  onClick={() => setSavingsActivity([])}
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+            {savingsActivity.length === 0 ? (
+              <div style={{ fontSize: 12, color: "var(--muted)" }}>
+                Additions and deletions detected across devices will appear here.
+              </div>
+            ) : (
+              <table>
+                <tbody>
+                  {savingsActivity.slice(0, 12).map((ev) => (
+                    <tr key={ev.id}>
+                      <td className="muted">{ev.time}</td>
+                      <td>
+                        <strong style={{ color: ev.action === "deleted" ? "var(--danger, #f43f5e)" : "var(--gold)" }}>
+                          {ev.action === "deleted" ? "Deleted" : "Added"}
+                        </strong>{" "}
+                        · {ev.note} <span className="muted">({ev.date})</span>
+                      </td>
+                      <td className={`amt ${ev.type === "in" ? "gold" : "over"}`}>
+                        {ev.type === "in" ? "+" : "−"}
+                        {fmt(ev.amount)}
+                      </td>
+                      <td className="muted" style={{ textAlign: "right", fontSize: 11 }}>
+                        {ev.source}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
         </section>
       )}
 
