@@ -1,0 +1,135 @@
+import { useEffect, useState } from "react";
+
+type Overview = {
+  month: string;
+  median_variable_ticket: number;
+  zero_spend_streak_best_days: number;
+  cumulative_curve: { day: number; cumulative_variable: number; ideal_pace: number }[];
+  wow_dow: { label: string; current_week: number; prior_week: number }[];
+  category_deltas: {
+    category: string;
+    current: number;
+    previous: number;
+    delta: number;
+    pct_change: number | null;
+  }[];
+  pareto_top: { description: string; category: string; amount: number; cum_pct: number }[];
+  sources: { source: string; count: number; total: number }[];
+  anomalies: {
+    id: number;
+    date: string;
+    description: string;
+    category: string;
+    amount: number;
+    median: number;
+  }[];
+  sankey: { nodes: { id: string }[]; links: { source: string; target: string; value: number }[] };
+};
+
+export function AnalyticsTab({ apiBase, month }: { apiBase: string; month: string }) {
+  const [data, setData] = useState<Overview | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    fetch(`${apiBase}/analytics/overview?month=${encodeURIComponent(month)}`)
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+      .then((json) => active && (setData(json), setError(null)))
+      .catch((e) => active && setError(e.message));
+    return () => {
+      active = false;
+    };
+  }, [apiBase, month]);
+
+  if (error) return <div className="p-4 text-sm text-red-400">Analytics unavailable: {error}</div>;
+  if (!data) return <div className="p-4 text-sm opacity-70">Loading analytics…</div>;
+
+  return (
+    <div className="space-y-6">
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+        <div className="rounded-xl border p-3">
+          <div className="text-xs opacity-70">Median Variable Ticket</div>
+          <div className="text-lg font-semibold">
+            ₹{data.median_variable_ticket.toLocaleString("en-IN")}
+          </div>
+        </div>
+        <div className="rounded-xl border p-3">
+          <div className="text-xs opacity-70">Best Zero-Spend Streak</div>
+          <div className="text-lg font-semibold">{data.zero_spend_streak_best_days} days</div>
+        </div>
+        <div className="rounded-xl border p-3">
+          <div className="text-xs opacity-70">Spike Alerts (2x+ median)</div>
+          <div className="text-lg font-semibold">{data.anomalies.length}</div>
+        </div>
+        <div className="rounded-xl border p-3">
+          <div className="text-xs opacity-70">Channels</div>
+          <div className="text-sm font-medium">
+            {data.sources.map((s) => `${s.source}: ${s.count}`).join(" · ") || "—"}
+          </div>
+        </div>
+      </div>
+
+      <div className="rounded-xl border p-4">
+        <h3 className="text-sm font-semibold mb-2">Month-over-Month Category Deltas</h3>
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="border-b text-left opacity-70">
+                <th className="py-1.5">Category</th>
+                <th className="py-1.5">This Month</th>
+                <th className="py-1.5">Last Month</th>
+                <th className="py-1.5">Change</th>
+              </tr>
+            </thead>
+            <tbody>
+              {data.category_deltas.map((row) => (
+                <tr key={row.category} className="border-b/40">
+                  <td className="py-1.5">{row.category}</td>
+                  <td className="py-1.5">₹{row.current.toLocaleString("en-IN")}</td>
+                  <td className="py-1.5">₹{row.previous.toLocaleString("en-IN")}</td>
+                  <td className="py-1.5">
+                    {row.delta >= 0 ? "+" : ""}₹{row.delta.toLocaleString("en-IN")}
+                    {row.pct_change !== null ? ` (${row.pct_change}%)` : ""}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className="grid md:grid-cols-2 gap-4">
+        <div className="rounded-xl border p-4">
+          <h3 className="text-sm font-semibold mb-2">Week-over-Week (Mon–Sun Variable)</h3>
+          <div className="space-y-1.5 text-sm">
+            {data.wow_dow.map((d) => (
+              <div key={d.label} className="flex justify-between">
+                <span>{d.label}</span>
+                <span>
+                  ₹{d.current_week.toLocaleString("en-IN")} vs ₹
+                  {d.prior_week.toLocaleString("en-IN")}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="rounded-xl border p-4">
+          <h3 className="text-sm font-semibold mb-2">Pareto Top Spends</h3>
+          <ul className="space-y-1 text-sm">
+            {data.pareto_top.slice(0, 6).map((p, i) => (
+              <li key={i} className="flex justify-between">
+                <span className="truncate pr-2">
+                  {p.description} ({p.category})
+                </span>
+                <span>
+                  ₹{p.amount.toLocaleString("en-IN")} · {p.cum_pct}%
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      </div>
+    </div>
+  );
+}

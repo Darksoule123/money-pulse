@@ -9,6 +9,7 @@ from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
+from analytics import build_analytics_overview
 from db import get_conn
 
 app = FastAPI(title="Money Pulse API")
@@ -376,6 +377,16 @@ def build_range_summary_message(conn, start_date: str, end_date: str) -> str:
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+@app.get("/analytics/overview")
+def analytics_overview(month: Optional[str] = None):
+    ym = month or datetime.now().strftime("%Y-%m")
+    conn = get_conn()
+    try:
+        return build_analytics_overview(conn, ym, compute_forecast)
+    finally:
+        conn.close()
 
 
 @app.get("/summary")
