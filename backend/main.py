@@ -217,8 +217,9 @@ def summary(month: Optional[str] = None):
     ym = month or datetime.now().strftime("%Y-%m")
     if not YM_RE.match(ym):
         raise HTTPException(status_code=400, detail="Invalid month; expected YYYY-MM")
+    year_prefix = ym[:4]
     forecast = compute_forecast_from_sheets(ym)
-    all_txs = list_transactions_from_sheet(limit=1000)
+    all_txs = list_transactions_from_sheet(limit=1000, years=[year_prefix])
 
     by_month: dict[str, dict[str, float]] = {}
     dow_totals = [0.0] * 7
@@ -252,7 +253,6 @@ def summary(month: Optional[str] = None):
             desc_totals[label] += amt
 
     current_ym = datetime.now().strftime("%Y-%m")
-    year_prefix = ym[:4]
     start_ym = f"{year_prefix}-01"
     max_present = max(by_month.keys(), default=ym)
     end_ym = max(ym, current_ym if current_ym.startswith(year_prefix) else max_present)
