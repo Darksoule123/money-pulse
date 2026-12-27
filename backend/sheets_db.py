@@ -3,10 +3,12 @@ import os
 import threading
 import time
 from datetime import date
-from typing import Any, Optional
+from typing import Any, Callable, Optional, TypeVar
 
 import gspread
 from google.oauth2.service_account import Credentials
+
+T = TypeVar("T")
 
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -26,10 +28,27 @@ TIER_30K = 30000.0
 TIER_32K = 32000.0
 TIER_33_5K = 33500.0
 
-CACHE_TTL_SECONDS = 25.0
+CACHE_TTL_SECONDS = 90.0
 _LOCK = threading.Lock()
 _CACHE: dict[str, tuple[float, Any]] = {}
 _CLIENT: Optional[gspread.Client] = None
+_SPREADSHEET: Optional[gspread.Spreadsheet] = None
+_WORKSHEETS: dict[str, gspread.Worksheet] = {}
+
+
+def _with_retry(fn: Callable[[], T], attempts: int = 5) -> T:
+    delay = 1.5
+    for i in range(attempts):
+        try:
+            return fn()
+        except gspread.exceptions.APIError as exc:
+            msg = str(exc)
+            is_quota = "429" in msg or "Quota exceeded" in msg or "RATE_LIMIT_EXCEEDED" in msg
+            if is_quota and i < attempts - 1:
+                time.sleep(delay)
+                delay = min(delay * 2.0, 12.0)
+                continue
+            raise
 
 
 def _get_client() -> gspread.Client:
@@ -46,10 +65,25 @@ def _get_client() -> gspread.Client:
 
 
 def _get_spreadsheet() -> gspread.Spreadsheet:
+    global _SPREADSHEET
+    if _SPREADSHEET is not None:
+        return _SPREADSHEET
     sheet_id = os.getenv("GOOGLE_SHEET_ID", "").strip()
     if not sheet_id:
         raise RuntimeError("GOOGLE_SHEET_ID is not set")
-    return _get_client().open_by_key(sheet_id)
+    _SPREADSHEET = _with_retry(lambda: _get_client().open_by_key(sheet_id))
+    return _SPREADSHEET
+
+
+def _get_worksheet(tab: str) -> gspread.Worksheet:
+    with _LOCK:
+        ws = _WORKSHEETS.get(tab)
+    if ws is not None:
+        return ws
+    ws = _with_retry(lambda: _get_spreadsheet().worksheet(tab))
+    with _LOCK:
+        _WORKSHEETS[tab] = ws
+    return ws
 
 
 def _cache_get(key: str) -> Optional[Any]:
@@ -65,9 +99,9 @@ def _cache_get(key: str) -> Optional[Any]:
         return value
 
 
-def _cache_set(key: str, value: Any) -> None:
+def _cache_set(key: str, value: Any, ttl: float = CACHE_TTL_SECONDS) -> None:
     with _LOCK:
-        _CACHE[key] = (time.monotonic() + CACHE_TTL_SECONDS, value)
+        _CACHE[key] = (time.monotonic() + ttl, value)
 
 
 def invalidate_cache(prefix: Optional[str] = None) -> None:
@@ -105,115 +139,74 @@ def month_tab_name(ym: str) -> str:
     return MONTH_TABS[parts[1]]
 
 
-def _ensure_month_headers(ws: gspread.Worksheet, base_cap: float = TIER_30K) -> None:
-    header_vals = ws.batch_get(["A1:B4", "D2:E2", "A5:E5"])
-    a1_b4 = header_vals[0] if len(header_vals) > 0 else []
-    d2_e2 = header_vals[1] if len(header_vals) > 1 else []
-    a5_e5 = header_vals[2] if len(header_vals) > 2 else []
+def _grid_cell(grid: list[list[Any]], row_idx: int, col_idx: int) -> Any:
+    if len(grid) > row_idx and len(grid[row_idx]) > col_idx:
+        return grid[row_idx][col_idx]
+    return None
 
+
+def _ensure_month_headers_on_write(ws: gspread.Worksheet, base_cap: float = TIER_30K) -> None:
+    grid = _with_retry(lambda: ws.get("A1:E5")) or []
     updates = []
-    if not a1_b4 or len(a1_b4) < 1 or not a1_b4[0]:
+
+    b1 = _grid_cell(grid, 0, 1)
+    if not str(b1 or "").startswith("="):
         updates.append({"range": "A1:B1", "values": [["Total Spent", "=SUM(E6:E505)"]]})
-    elif len(a1_b4[0]) < 2 or not str(a1_b4[0][1]).startswith("="):
-        updates.append({"range": "B1", "values": [["=SUM(E6:E505)"]]})
 
-    if len(a1_b4) < 3 or not a1_b4[2]:
-        updates.append({"range": "A3", "values": [["Left"]]})
-    if len(a1_b4) < 4 or not a1_b4[3]:
-        updates.append({"range": "A4", "values": [["Salary"]]})
-    if len(a1_b4) >= 4 and len(a1_b4[3]) >= 2 and str(a1_b4[3][1]).strip() != "":
-        if len(a1_b4) < 3 or len(a1_b4[2]) < 2 or not str(a1_b4[2][1]).startswith("="):
-            updates.append({"range": "B3", "values": [["=B4-B1"]]})
-
-    if not d2_e2 or not d2_e2[0]:
+    e2 = _grid_cell(grid, 1, 4)
+    if str(e2 or "").strip() == "":
         updates.append({"range": "D2:E2", "values": [["Monthly Cap", base_cap]]})
-    elif len(d2_e2[0]) < 2 or str(d2_e2[0][1]).strip() == "":
-        updates.append({"range": "E2", "values": [[base_cap]]})
+
+    a3 = _grid_cell(grid, 2, 0)
+    b3 = _grid_cell(grid, 2, 1)
+    if str(a3 or "").strip() == "":
+        updates.append({"range": "A3", "values": [["Left"]]})
+    if not str(b3 or "").startswith("="):
+        updates.append({"range": "B3", "values": [["=B4-B1"]]})
+
+    a4 = _grid_cell(grid, 3, 0)
+    if str(a4 or "").strip() == "":
+        updates.append({"range": "A4", "values": [["Salary"]]})
 
     expected_headers = ["SI NO", "Description", "Category", "Date", "Amount"]
-    if not a5_e5 or a5_e5[0] != expected_headers:
+    row5 = grid[4] if len(grid) > 4 else []
+    if row5[:5] != expected_headers:
         updates.append({"range": "A5:E5", "values": [expected_headers]})
 
     if updates:
-        ws.batch_update(updates, value_input_option="USER_ENTERED")
+        _with_retry(lambda: ws.batch_update(updates, value_input_option="USER_ENTERED"))
 
 
-def _ensure_savings_headers(ws: gspread.Worksheet) -> None:
-    vals = ws.batch_get(["A1:B1", "A3:E3"])
-    a1_b1 = vals[0] if len(vals) > 0 else []
-    a3_e3 = vals[1] if len(vals) > 1 else []
+def _ensure_savings_headers_on_write(ws: gspread.Worksheet) -> None:
+    grid = _with_retry(lambda: ws.get("A1:E3")) or []
     updates = []
 
-    if not a1_b1 or not a1_b1[0]:
+    b1 = _grid_cell(grid, 0, 1)
+    if not str(b1 or "").startswith("="):
         updates.append({
             "range": "A1:B1",
             "values": [["Savings Balance", '=SUMIF(C4:C,"in",E4:E)-SUMIF(C4:C,"out",E4:E)']],
         })
-    elif len(a1_b1[0]) < 2 or not str(a1_b1[0][1]).startswith("="):
-        updates.append({
-            "range": "B1",
-            "values": [['=SUMIF(C4:C,"in",E4:E)-SUMIF(C4:C,"out",E4:E)']],
-        })
 
     expected = ["SI NO", "Description", "IN/OUT", "Date", "Amount"]
-    if not a3_e3 or a3_e3[0] != expected:
+    row3 = grid[2] if len(grid) > 2 else []
+    if row3[:5] != expected:
         updates.append({"range": "A3:E3", "values": [expected]})
 
     if updates:
-        ws.batch_update(updates, value_input_option="USER_ENTERED")
+        _with_retry(lambda: ws.batch_update(updates, value_input_option="USER_ENTERED"))
 
 
-def get_budget_from_sheet(ym: str) -> dict[str, Any]:
-    cache_key = f"budget:{ym}"
+def _read_month_grid(ym: str) -> list[list[Any]]:
+    cache_key = f"month_grid:{ym}"
     cached = _cache_get(cache_key)
     if cached is not None:
         return cached
-
     tab = month_tab_name(ym)
-    ws = _get_spreadsheet().worksheet(tab)
-    _ensure_month_headers(ws)
-
-    ranges = ws.batch_get(["B4", "E2", "B1", "B3"])
-    salary = _parse_num(ranges[0][0][0] if ranges and ranges[0] and ranges[0][0] else 0.0)
-    base_cap = _parse_num(ranges[1][0][0] if len(ranges) > 1 and ranges[1] and ranges[1][0] else TIER_30K, TIER_30K)
-    total_spent = _parse_num(ranges[2][0][0] if len(ranges) > 2 and ranges[2] and ranges[2][0] else 0.0)
-    left = _parse_num(ranges[3][0][0] if len(ranges) > 3 and ranges[3] and ranges[3][0] else salary - total_spent)
-
-    txs = list_transactions_from_sheet(month=ym)
-    rent_spent = sum(t["amount"] for t in txs if t["category"].strip().lower() == "rent")
-    var_spent = sum(t["amount"] for t in txs if t["expense_type"] == "variable")
-    tiered = compute_tiered_caps(rent_spent, var_spent, base_cap=base_cap)
-
-    result = {
-        "month": ym,
-        "salary": round(salary, 2),
-        "monthly_cap": round(base_cap, 2),
-        "active_cap": tiered["active_var_cap"],
-        "total_spent": round(total_spent, 2),
-        "left": round(left, 2),
-        "extras": [],
-        "tiers": tiered,
-    }
-    _cache_set(cache_key, result)
-    return result
-
-
-def put_budget_to_sheet(ym: str, salary: float, monthly_cap: float = TIER_30K) -> dict[str, Any]:
-    tab = month_tab_name(ym)
-    ws = _get_spreadsheet().worksheet(tab)
-    _ensure_month_headers(ws, base_cap=monthly_cap)
-
-    ws.batch_update(
-        [
-            {"range": "B4", "values": [[float(salary)]]},
-            {"range": "E2", "values": [[float(monthly_cap)]]},
-            {"range": "B3", "values": [["=B4-B1"]]},
-        ],
-        value_input_option="USER_ENTERED",
-    )
-    invalidate_cache(f"budget:{ym}")
-    invalidate_cache("summary")
-    return {"status": "saved", "month": ym, "salary": float(salary), "monthly_cap": float(monthly_cap)}
+    ws = _get_worksheet(tab)
+    grid = _with_retry(lambda: ws.get("A1:E505")) or []
+    _cache_set(cache_key, grid)
+    return grid
 
 
 def compute_tiered_caps(rent_spent: float, variable_spent: float, base_cap: float = TIER_30K) -> dict[str, Any]:
@@ -251,15 +244,8 @@ def compute_tiered_caps(rent_spent: float, variable_spent: float, base_cap: floa
     }
 
 
-def _read_month_rows(ym: str) -> list[dict[str, Any]]:
-    cache_key = f"tx_rows:{ym}"
-    cached = _cache_get(cache_key)
-    if cached is not None:
-        return cached
-
-    tab = month_tab_name(ym)
-    ws = _get_spreadsheet().worksheet(tab)
-    rows = ws.get("A6:E505") or []
+def _parse_month_rows_from_grid(ym: str, grid: list[list[Any]]) -> list[dict[str, Any]]:
+    rows = grid[5:] if len(grid) > 5 else []
     out: list[dict[str, Any]] = []
     for idx, r in enumerate(rows, start=6):
         if not any(str(c).strip() for c in r):
@@ -281,8 +267,63 @@ def _read_month_rows(ym: str) -> list[dict[str, Any]]:
             "source": "sheets",
             "needs_review": 0,
         })
-    _cache_set(cache_key, out)
     return out
+
+
+def get_budget_from_sheet(ym: str) -> dict[str, Any]:
+    cache_key = f"budget:{ym}"
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return cached
+
+    grid = _read_month_grid(ym)
+    salary = _parse_num(_grid_cell(grid, 3, 1), 0.0)       # B4
+    base_cap = _parse_num(_grid_cell(grid, 1, 4), TIER_30K)  # E2
+    total_spent = _parse_num(_grid_cell(grid, 0, 1), 0.0)  # B1
+    txs = _parse_month_rows_from_grid(ym, grid)
+    if total_spent == 0.0 and txs:
+        total_spent = sum(t["amount"] for t in txs)
+
+    left_raw = _grid_cell(grid, 2, 1)  # B3
+    left = _parse_num(left_raw, salary - total_spent) if str(left_raw or "").strip() != "" else (salary - total_spent)
+
+    rent_spent = sum(t["amount"] for t in txs if t["category"].strip().lower() == "rent")
+    var_spent = sum(t["amount"] for t in txs if t["expense_type"] == "variable")
+    tiered = compute_tiered_caps(rent_spent, var_spent, base_cap=base_cap)
+
+    result = {
+        "month": ym,
+        "salary": round(salary, 2),
+        "monthly_cap": round(base_cap, 2),
+        "active_cap": tiered["active_var_cap"],
+        "total_spent": round(total_spent, 2),
+        "left": round(left, 2),
+        "extras": [],
+        "tiers": tiered,
+    }
+    _cache_set(cache_key, result)
+    return result
+
+
+def put_budget_to_sheet(ym: str, salary: float, monthly_cap: float = TIER_30K) -> dict[str, Any]:
+    tab = month_tab_name(ym)
+    ws = _get_worksheet(tab)
+    _ensure_month_headers_on_write(ws, base_cap=monthly_cap)
+
+    _with_retry(
+        lambda: ws.batch_update(
+            [
+                {"range": "B4", "values": [[float(salary)]]},
+                {"range": "E2", "values": [[float(monthly_cap)]]},
+                {"range": "B3", "values": [["=B4-B1"]]},
+            ],
+            value_input_option="USER_ENTERED",
+        )
+    )
+    invalidate_cache(f"month_grid:{ym}")
+    invalidate_cache(f"budget:{ym}")
+    invalidate_cache("summary")
+    return {"status": "saved", "month": ym, "salary": float(salary), "monthly_cap": float(monthly_cap)}
 
 
 def list_transactions_from_sheet(month: Optional[str] = None, limit: int = 500) -> list[dict[str, Any]]:
@@ -290,7 +331,8 @@ def list_transactions_from_sheet(month: Optional[str] = None, limit: int = 500) 
     all_rows: list[dict[str, Any]] = []
     for ym in months:
         try:
-            all_rows.extend(_read_month_rows(ym))
+            grid = _read_month_grid(ym)
+            all_rows.extend(_parse_month_rows_from_grid(ym, grid))
         except Exception:
             continue
     all_rows.sort(key=lambda r: (r.get("date") or "", r.get("row_number") or 0), reverse=True)
@@ -307,10 +349,10 @@ def create_transaction_in_sheet(
     dt = tx_date or date.today().isoformat()
     ym = dt[:7]
     tab = month_tab_name(ym)
-    ws = _get_spreadsheet().worksheet(tab)
-    _ensure_month_headers(ws)
+    ws = _get_worksheet(tab)
+    _ensure_month_headers_on_write(ws)
 
-    existing = ws.get("A6:E505") or []
+    existing = _with_retry(lambda: ws.get("A6:E505")) or []
     next_row = 6
     last_si = 0
     for offset, r in enumerate(existing):
@@ -323,9 +365,15 @@ def create_transaction_in_sheet(
     si_no = last_si + 1
     cat = (category or "").strip() or "Uncategorised"
     desc = (description or "").strip() or cat
-    ws.update(f"A{next_row}:E{next_row}", [[si_no, desc, cat, dt, float(amount)]], value_input_option="USER_ENTERED")
+    _with_retry(
+        lambda: ws.update(
+            f"A{next_row}:E{next_row}",
+            [[si_no, desc, cat, dt, float(amount)]],
+            value_input_option="USER_ENTERED",
+        )
+    )
 
-    invalidate_cache(f"tx_rows:{ym}")
+    invalidate_cache(f"month_grid:{ym}")
     invalidate_cache(f"budget:{ym}")
     invalidate_cache("summary")
     return {
@@ -350,8 +398,8 @@ def patch_transaction_in_sheet(
     ym, row_str = tx_id.rsplit("-", 1)
     row_num = int(row_str)
     tab = month_tab_name(ym)
-    ws = _get_spreadsheet().worksheet(tab)
-    current = ws.get(f"A{row_num}:E{row_num}")
+    ws = _get_worksheet(tab)
+    current = _with_retry(lambda: ws.get(f"A{row_num}:E{row_num}"))
     if not current or not current[0]:
         return False
     row = current[0]
@@ -360,9 +408,16 @@ def patch_transaction_in_sheet(
     cat = category.strip() if category is not None else (row[2] if len(row) > 2 else "Uncategorised")
     dt = tx_date or (row[3] if len(row) > 3 else f"{ym}-01")
     amt = float(amount) if amount is not None else _parse_num(row[4] if len(row) > 4 else 0.0)
-    ws.update(f"A{row_num}:E{row_num}", [[si_no, desc, cat, dt, amt]], value_input_option="USER_ENTERED")
-    invalidate_cache(f"tx_rows:{ym}")
+    _with_retry(
+        lambda: ws.update(
+            f"A{row_num}:E{row_num}",
+            [[si_no, desc, cat, dt, amt]],
+            value_input_option="USER_ENTERED",
+        )
+    )
+    invalidate_cache(f"month_grid:{ym}")
     invalidate_cache(f"budget:{ym}")
+    invalidate_cache("summary")
     return True
 
 
@@ -370,13 +425,14 @@ def delete_transaction_from_sheet(tx_id: str) -> bool:
     ym, row_str = tx_id.rsplit("-", 1)
     row_num = int(row_str)
     tab = month_tab_name(ym)
-    ws = _get_spreadsheet().worksheet(tab)
-    current = ws.get(f"A{row_num}:E{row_num}")
+    ws = _get_worksheet(tab)
+    current = _with_retry(lambda: ws.get(f"A{row_num}:E{row_num}"))
     if not current or not current[0]:
         return False
-    ws.delete_rows(row_num)
-    invalidate_cache(f"tx_rows:{ym}")
+    _with_retry(lambda: ws.delete_rows(row_num))
+    invalidate_cache(f"month_grid:{ym}")
     invalidate_cache(f"budget:{ym}")
+    invalidate_cache("summary")
     return True
 
 
@@ -386,9 +442,8 @@ def list_savings_from_sheet() -> list[dict[str, Any]]:
     if cached is not None:
         return cached
 
-    ws = _get_spreadsheet().worksheet("Savings")
-    _ensure_savings_headers(ws)
-    rows = ws.get("A4:E505") or []
+    ws = _get_worksheet("Savings")
+    rows = _with_retry(lambda: ws.get("A4:E505")) or []
     entries: list[dict[str, Any]] = []
     for idx, r in enumerate(rows, start=4):
         if not any(str(c).strip() for c in r):
@@ -409,10 +464,10 @@ def list_savings_from_sheet() -> list[dict[str, Any]]:
 
 
 def create_savings_in_sheet(entry_type: str, amount: float, note: str, tx_date: Optional[str] = None) -> dict[str, Any]:
-    ws = _get_spreadsheet().worksheet("Savings")
-    _ensure_savings_headers(ws)
+    ws = _get_worksheet("Savings")
+    _ensure_savings_headers_on_write(ws)
 
-    existing = ws.get("A4:E505") or []
+    existing = _with_retry(lambda: ws.get("A4:E505")) or []
     next_row = 4
     last_si = 0
     for offset, r in enumerate(existing):
@@ -426,17 +481,23 @@ def create_savings_in_sheet(entry_type: str, amount: float, note: str, tx_date: 
     dt = tx_date or date.today().isoformat()
     direction = "out" if str(entry_type).lower() == "out" else "in"
     label = (note or "").strip() or ("Withdrawal" if direction == "out" else "Deposit")
-    ws.update(f"A{next_row}:E{next_row}", [[si_no, label, direction, dt, float(amount)]], value_input_option="USER_ENTERED")
+    _with_retry(
+        lambda: ws.update(
+            f"A{next_row}:E{next_row}",
+            [[si_no, label, direction, dt, float(amount)]],
+            value_input_option="USER_ENTERED",
+        )
+    )
     invalidate_cache("savings:all")
     return {"id": str(next_row), "si_no": si_no, "type": direction, "amount": float(amount), "note": label, "date": dt}
 
 
 def delete_savings_from_sheet(entry_id: str) -> bool:
     row_num = int(entry_id)
-    ws = _get_spreadsheet().worksheet("Savings")
-    current = ws.get(f"A{row_num}:E{row_num}")
+    ws = _get_worksheet("Savings")
+    current = _with_retry(lambda: ws.get(f"A{row_num}:E{row_num}"))
     if not current or not current[0]:
         return False
-    ws.delete_rows(row_num)
+    _with_retry(lambda: ws.delete_rows(row_num))
     invalidate_cache("savings:all")
     return True
