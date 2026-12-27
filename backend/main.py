@@ -365,20 +365,35 @@ def analytics_overview(month: Optional[str] = None):
         })
     category_deltas.sort(key=lambda item: abs(item["delta"]), reverse=True)
 
-    # Spike alerts (>= 2x median variable ticket)
-    threshold = median_ticket * 2.0 if median_ticket > 0 else float("inf")
-    anomalies = [
-        {
-            "id": t["id"],
-            "description": t["description"],
-            "category": t["category"],
-            "date": t["date"],
-            "amount": t["amount"],
-            "ratio_to_median": round(t["amount"] / median_ticket, 2) if median_ticket > 0 else None,
-        }
-        for t in var_txs
-        if t["amount"] >= threshold
-    ]
+    # Spike alerts (>= 2x category median for categories with >= 3 entries)
+    cat_amounts_map: dict[str, list[float]] = defaultdict(list)
+    for t in var_txs:
+        amt = float(t.get("amount") or 0.0)
+        if amt > 0:
+            cat_amounts_map[str(t.get("category") or "Uncategorised").strip()].append(amt)
+
+    cat_medians = {
+        cat: float(statistics.median(vals))
+        for cat, vals in cat_amounts_map.items()
+        if len(vals) >= 3
+    }
+
+    anomalies = []
+    for t in var_txs:
+        cat = str(t.get("category") or "Uncategorised").strip()
+        med = cat_medians.get(cat)
+        amt = float(t.get("amount") or 0.0)
+        if med and med > 0 and amt >= med * 2.0:
+            anomalies.append({
+                "id": t["id"],
+                "description": t["description"],
+                "category": cat,
+                "date": t["date"],
+                "amount": round(amt, 2),
+                "category_median": round(med, 2),
+                "median": round(med, 2),
+                "ratio_to_median": round(amt / med, 2),
+            })
 
     # Category breakdown for extra context
     total_all = sum(curr_cats.values()) or 1.0
@@ -397,7 +412,11 @@ def analytics_overview(month: Optional[str] = None):
         "month_elapsed_pct": month_elapsed_pct,
         "cap_used_pct": forecast["pct_of_cap"],
         "pace_delta_pct": round(forecast["pct_of_cap"] - month_elapsed_pct, 1),
-        "status": "ahead" if forecast["pct_of_cap"] > month_elapsed_pct + 5 else ("behind" if forecast["pct_of_cap"] < month_elapsed_pct - 5 else "on_track"),
+        "status": (
+            "ahead"
+            if forecast["pct_of_cap"] > month_elapsed_pct + 5
+            else ("behind" if forecast["pct_of_cap"] < month_elapsed_pct - 5 else "on_track")
+        ),
     }
 
     return {
@@ -410,6 +429,7 @@ def analytics_overview(month: Optional[str] = None):
         "sources": [{"source": "sheets", "count": len(txs)}],
         "category_deltas": category_deltas,
         "pareto_top": pareto,
+        "top_variable_spends": pareto,
         "category_breakdown": category_breakdown,
         "spending_pace": spending_pace,
     }
