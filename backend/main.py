@@ -122,6 +122,23 @@ def _prev_ym(ym: str) -> str:
     return f"{year}-{month - 1:02d}"
 
 
+def _iter_ym_range(start_ym: str, end_ym: str) -> list[str]:
+    sy, sm = map(int, start_ym.split("-"))
+    ey, em = map(int, end_ym.split("-"))
+    if (sy, sm) > (ey, em):
+        return []
+    out: list[str] = []
+    y, m = sy, sm
+    while (y, m) <= (ey, em):
+        out.append(f"{y:04d}-{m:02d}")
+        if m == 12:
+            y += 1
+            m = 1
+        else:
+            m += 1
+    return out
+
+
 def _best_zero_spend_streak(ym: str, spend_dates: set[date]) -> int:
     year, month = map(int, ym.split("-"))
     days_in_month = calendar.monthrange(year, month)[1]
@@ -234,15 +251,26 @@ def summary(month: Optional[str] = None):
             label = str(t.get("description") or t.get("category") or "Item").strip()
             desc_totals[label] += amt
 
-    monthly_series = [
-        {
-            "month": v["month"],
+    current_ym = datetime.now().strftime("%Y-%m")
+    year_prefix = ym[:4]
+    start_ym = f"{year_prefix}-01"
+    max_present = max(by_month.keys(), default=ym)
+    end_ym = max(ym, current_ym if current_ym.startswith(year_prefix) else max_present)
+    if max_present.startswith(year_prefix):
+        end_ym = max(end_ym, max_present)
+
+    monthly_series = []
+    for m_key in _iter_ym_range(start_ym, end_ym):
+        v = by_month.get(
+            m_key,
+            {"month": m_key, "variable_spend": 0.0, "fixed_spend": 0.0, "investment_spend": 0.0},
+        )
+        monthly_series.append({
+            "month": m_key,
             "variable_spend": round(v["variable_spend"], 2),
             "fixed_spend": round(v["fixed_spend"], 2),
             "investment_spend": round(v["investment_spend"], 2),
-        }
-        for _, v in sorted(by_month.items())
-    ]
+        })
 
     dow_series = [
         {
@@ -307,7 +335,6 @@ def analytics_overview(month: Optional[str] = None):
     prev_cats: dict[str, float] = defaultdict(float)
     cat_counts: dict[str, int] = defaultdict(int)
     spend_dates: set[date] = set()
-    week_buckets: dict[date, dict[str, float]] = defaultdict(lambda: {"variable": 0.0, "total": 0.0})
 
     for t in txs:
         cat = str(t.get("category") or "Uncategorised").strip()
@@ -318,10 +345,6 @@ def analytics_overview(month: Optional[str] = None):
         parsed = _parse_iso_date(t.get("date"))
         if parsed is not None:
             spend_dates.add(parsed)
-            monday = parsed - timedelta(days=parsed.weekday())
-            week_buckets[monday]["total"] += amt
-            if t["expense_type"] == "variable":
-                week_buckets[monday]["variable"] += amt
 
     for t in prev_txs:
         cat = str(t.get("category") or "Uncategorised").strip()
@@ -341,17 +364,6 @@ def analytics_overview(month: Optional[str] = None):
             "pct_change": pct_change,
         })
     category_deltas.sort(key=lambda item: abs(item["delta"]), reverse=True)
-
-    # Week-over-Week (Mon-Sun)
-    wow_dow = [
-        {
-            "week_start": wk.isoformat(),
-            "week_end": (wk + timedelta(days=6)).isoformat(),
-            "variable_spend": round(vals["variable"], 2),
-            "total_spend": round(vals["total"], 2),
-        }
-        for wk, vals in sorted(week_buckets.items())
-    ]
 
     # Spike alerts (>= 2x median variable ticket)
     threshold = median_ticket * 2.0 if median_ticket > 0 else float("inf")
@@ -397,7 +409,6 @@ def analytics_overview(month: Optional[str] = None):
         "anomalies": anomalies,
         "sources": [{"source": "sheets", "count": len(txs)}],
         "category_deltas": category_deltas,
-        "wow_dow": wow_dow,
         "pareto_top": pareto,
         "category_breakdown": category_breakdown,
         "spending_pace": spending_pace,
