@@ -130,7 +130,7 @@ def _ensure_month_headers(ws: gspread.Worksheet, base_cap: float = TIER_30K) -> 
     elif len(d2_e2[0]) < 2 or str(d2_e2[0][1]).strip() == "":
         updates.append({"range": "E2", "values": [[base_cap]]})
 
-    expected_headers = ["SI NO", "Description", "Category", "Date", "Price"]
+    expected_headers = ["SI NO", "Description", "Category", "Date", "Amount"]
     if not a5_e5 or a5_e5[0] != expected_headers:
         updates.append({"range": "A5:E5", "values": [expected_headers]})
 
@@ -155,7 +155,7 @@ def _ensure_savings_headers(ws: gspread.Worksheet) -> None:
             "values": [['=SUMIF(C4:C,"in",E4:E)-SUMIF(C4:C,"out",E4:E)']],
         })
 
-    expected = ["SI NO", "Description", "IN/OUT", "Date", "Price"]
+    expected = ["SI NO", "Description", "IN/OUT", "Date", "Amount"]
     if not a3_e3 or a3_e3[0] != expected:
         updates.append({"range": "A3:E3", "values": [expected]})
 
