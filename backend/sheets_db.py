@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import threading
 import time
 from datetime import date, datetime
@@ -32,8 +33,9 @@ CACHE_TTL_SECONDS = 90.0
 _LOCK = threading.Lock()
 _CACHE: dict[str, tuple[float, Any]] = {}
 _CLIENT: Optional[gspread.Client] = None
-_SPREADSHEET: Optional[gspread.Spreadsheet] = None
-_WORKSHEETS: dict[str, gspread.Worksheet] = {}
+_SPREADSHEETS: dict[str, gspread.Spreadsheet] = {}
+_WORKSHEETS: dict[tuple[str, str], gspread.Worksheet] = {}
+_YEAR_RE = re.compile(r"^\d{4}$")
 
 
 def _with_retry(fn: Callable[[], T], attempts: int = 5) -> T:
@@ -64,25 +66,80 @@ def _get_client() -> gspread.Client:
     return _CLIENT
 
 
-def _get_spreadsheet() -> gspread.Spreadsheet:
-    global _SPREADSHEET
-    if _SPREADSHEET is not None:
-        return _SPREADSHEET
-    sheet_id = os.getenv("GOOGLE_SHEET_ID", "").strip()
-    if not sheet_id:
-        raise RuntimeError("GOOGLE_SHEET_ID is not set")
-    _SPREADSHEET = _with_retry(lambda: _get_client().open_by_key(sheet_id))
-    return _SPREADSHEET
+def _sheet_ids_by_year() -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    raw_map = os.getenv("GOOGLE_SHEET_IDS_JSON", "").strip()
+    if raw_map:
+        parsed = json.loads(raw_map)
+        if isinstance(parsed, dict):
+            for k, v in parsed.items():
+                yr = str(k).strip()
+                sid = str(v or "").strip()
+                if _YEAR_RE.match(yr) and sid:
+                    mapping[yr] = sid
+
+    for k, v in os.environ.items():
+        if k.startswith("GOOGLE_SHEET_ID_"):
+            yr = k.removeprefix("GOOGLE_SHEET_ID_").strip()
+            sid = (v or "").strip()
+            if _YEAR_RE.match(yr) and sid:
+                mapping[yr] = sid
+
+    fallback_id = os.getenv("GOOGLE_SHEET_ID", "").strip()
+    default_year = os.getenv("DEFAULT_SHEET_YEAR", "2026").strip()
+    if fallback_id and default_year not in mapping:
+        mapping[default_year] = fallback_id
+    return mapping
 
 
-def _get_worksheet(tab: str) -> gspread.Worksheet:
+def _resolve_sheet_id(year: str) -> str:
+    yr = str(year).strip()
+    mapping = _sheet_ids_by_year()
+    if yr in mapping:
+        return mapping[yr]
+    fallback_id = os.getenv("GOOGLE_SHEET_ID", "").strip()
+    if fallback_id:
+        return fallback_id
+    raise RuntimeError(f"No Google Sheet ID configured for year {yr}")
+
+
+def _configured_years() -> list[str]:
+    mapping = _sheet_ids_by_year()
+    if mapping:
+        return sorted(mapping.keys())
+    return [os.getenv("DEFAULT_SHEET_YEAR", "2026").strip() or "2026"]
+
+
+def _year_from_ym(ym: str) -> str:
+    parts = (ym or "").split("-")
+    if len(parts) != 2 or not _YEAR_RE.match(parts[0]) or parts[1] not in MONTH_TABS:
+        raise ValueError(f"Invalid month: {ym}")
+    return parts[0]
+
+
+def _get_spreadsheet(year: str) -> gspread.Spreadsheet:
+    yr = str(year).strip()
     with _LOCK:
-        ws = _WORKSHEETS.get(tab)
+        ss = _SPREADSHEETS.get(yr)
+    if ss is not None:
+        return ss
+    sheet_id = _resolve_sheet_id(yr)
+    ss = _with_retry(lambda: _get_client().open_by_key(sheet_id))
+    with _LOCK:
+        _SPREADSHEETS[yr] = ss
+    return ss
+
+
+def _get_worksheet(tab: str, year: Optional[str] = None) -> gspread.Worksheet:
+    yr = year or (os.getenv("DEFAULT_SHEET_YEAR", "2026").strip() or "2026")
+    key = (yr, tab)
+    with _LOCK:
+        ws = _WORKSHEETS.get(key)
     if ws is not None:
         return ws
-    ws = _with_retry(lambda: _get_spreadsheet().worksheet(tab))
+    ws = _with_retry(lambda: _get_spreadsheet(yr).worksheet(tab))
     with _LOCK:
-        _WORKSHEETS[tab] = ws
+        _WORKSHEETS[key] = ws
     return ws
 
 
@@ -145,10 +202,8 @@ def _normalize_date(raw: Any, ym: str) -> str:
 
 
 def month_tab_name(ym: str) -> str:
-    parts = (ym or "").split("-")
-    if len(parts) != 2 or parts[1] not in MONTH_TABS:
-        raise ValueError(f"Invalid month: {ym}")
-    return MONTH_TABS[parts[1]]
+    _year_from_ym(ym)
+    return MONTH_TABS[ym.split("-")[1]]
 
 
 def _grid_cell(grid: list[list[Any]], row_idx: int, col_idx: int) -> Any:
@@ -210,12 +265,13 @@ def _ensure_savings_headers_on_write(ws: gspread.Worksheet) -> None:
 
 
 def _read_month_grid(ym: str) -> list[list[Any]]:
-    cache_key = f"month_grid:{ym}"
+    yr = _year_from_ym(ym)
+    cache_key = f"month_grid:{yr}:{ym}"
     cached = _cache_get(cache_key)
     if cached is not None:
         return cached
     tab = month_tab_name(ym)
-    ws = _get_worksheet(tab)
+    ws = _get_worksheet(tab, year=yr)
     grid = _with_retry(lambda: ws.get("A1:E505")) or []
     _cache_set(cache_key, grid)
     return grid
@@ -299,7 +355,8 @@ def _parse_month_rows_from_grid(ym: str, grid: list[list[Any]]) -> list[dict[str
 
 
 def get_budget_from_sheet(ym: str) -> dict[str, Any]:
-    cache_key = f"budget:{ym}"
+    yr = _year_from_ym(ym)
+    cache_key = f"budget:{yr}:{ym}"
     cached = _cache_get(cache_key)
     if cached is not None:
         return cached
@@ -334,8 +391,9 @@ def get_budget_from_sheet(ym: str) -> dict[str, Any]:
 
 
 def put_budget_to_sheet(ym: str, salary: float, monthly_cap: float = TIER_30K) -> dict[str, Any]:
+    yr = _year_from_ym(ym)
     tab = month_tab_name(ym)
-    ws = _get_worksheet(tab)
+    ws = _get_worksheet(tab, year=yr)
     _ensure_month_headers_on_write(ws, base_cap=monthly_cap)
 
     _with_retry(
@@ -348,14 +406,17 @@ def put_budget_to_sheet(ym: str, salary: float, monthly_cap: float = TIER_30K) -
             value_input_option="USER_ENTERED",
         )
     )
-    invalidate_cache(f"month_grid:{ym}")
-    invalidate_cache(f"budget:{ym}")
+    invalidate_cache(f"month_grid:{yr}:{ym}")
+    invalidate_cache(f"budget:{yr}:{ym}")
     invalidate_cache("summary")
     return {"status": "saved", "month": ym, "salary": float(salary), "monthly_cap": float(monthly_cap)}
 
 
 def list_transactions_from_sheet(month: Optional[str] = None, limit: int = 500) -> list[dict[str, Any]]:
-    months = [month] if month else [f"2026-{m}" for m in MONTH_TABS]
+    if month:
+        months = [month]
+    else:
+        months = [f"{yr}-{m}" for yr in _configured_years() for m in MONTH_TABS]
     all_rows: list[dict[str, Any]] = []
     for ym in months:
         try:
@@ -376,8 +437,9 @@ def create_transaction_in_sheet(
 ) -> dict[str, Any]:
     dt = _normalize_date(tx_date, (tx_date or date.today().isoformat())[:7]) if tx_date else date.today().isoformat()
     ym = dt[:7]
+    yr = _year_from_ym(ym)
     tab = month_tab_name(ym)
-    ws = _get_worksheet(tab)
+    ws = _get_worksheet(tab, year=yr)
     _ensure_month_headers_on_write(ws)
 
     existing = _with_retry(lambda: ws.get("A6:E505")) or []
@@ -401,8 +463,8 @@ def create_transaction_in_sheet(
         )
     )
 
-    invalidate_cache(f"month_grid:{ym}")
-    invalidate_cache(f"budget:{ym}")
+    invalidate_cache(f"month_grid:{yr}:{ym}")
+    invalidate_cache(f"budget:{yr}:{ym}")
     invalidate_cache("summary")
     return {
         "id": f"{ym}-{next_row}",
@@ -425,8 +487,9 @@ def patch_transaction_in_sheet(
 ) -> bool:
     ym, row_str = tx_id.rsplit("-", 1)
     row_num = int(row_str)
+    yr = _year_from_ym(ym)
     tab = month_tab_name(ym)
-    ws = _get_worksheet(tab)
+    ws = _get_worksheet(tab, year=yr)
     current = _with_retry(lambda: ws.get(f"A{row_num}:E{row_num}"))
     if not current or not current[0]:
         return False
@@ -444,8 +507,8 @@ def patch_transaction_in_sheet(
             value_input_option="USER_ENTERED",
         )
     )
-    invalidate_cache(f"month_grid:{ym}")
-    invalidate_cache(f"budget:{ym}")
+    invalidate_cache(f"month_grid:{yr}:{ym}")
+    invalidate_cache(f"budget:{yr}:{ym}")
     invalidate_cache("summary")
     return True
 
@@ -453,25 +516,27 @@ def patch_transaction_in_sheet(
 def delete_transaction_from_sheet(tx_id: str) -> bool:
     ym, row_str = tx_id.rsplit("-", 1)
     row_num = int(row_str)
+    yr = _year_from_ym(ym)
     tab = month_tab_name(ym)
-    ws = _get_worksheet(tab)
+    ws = _get_worksheet(tab, year=yr)
     current = _with_retry(lambda: ws.get(f"A{row_num}:E{row_num}"))
     if not current or not current[0]:
         return False
     _with_retry(lambda: ws.delete_rows(row_num))
-    invalidate_cache(f"month_grid:{ym}")
-    invalidate_cache(f"budget:{ym}")
+    invalidate_cache(f"month_grid:{yr}:{ym}")
+    invalidate_cache(f"budget:{yr}:{ym}")
     invalidate_cache("summary")
     return True
 
 
-def list_savings_from_sheet() -> list[dict[str, Any]]:
-    cache_key = "savings:all"
+def list_savings_from_sheet(year: Optional[str] = None) -> list[dict[str, Any]]:
+    yr = year or (os.getenv("DEFAULT_SHEET_YEAR", "2026").strip() or "2026")
+    cache_key = f"savings:{yr}:all"
     cached = _cache_get(cache_key)
     if cached is not None:
         return cached
 
-    ws = _get_worksheet("Savings")
+    ws = _get_worksheet("Savings", year=yr)
     rows = _with_retry(lambda: ws.get("A4:E505")) or []
     entries: list[dict[str, Any]] = []
     for idx, r in enumerate(rows, start=4):
@@ -492,8 +557,16 @@ def list_savings_from_sheet() -> list[dict[str, Any]]:
     return entries
 
 
-def create_savings_in_sheet(entry_type: str, amount: float, note: str, tx_date: Optional[str] = None) -> dict[str, Any]:
-    ws = _get_worksheet("Savings")
+def create_savings_in_sheet(
+    entry_type: str,
+    amount: float,
+    note: str,
+    tx_date: Optional[str] = None,
+    year: Optional[str] = None,
+) -> dict[str, Any]:
+    dt = _normalize_date(tx_date, (tx_date or date.today().isoformat())[:7]) if tx_date else date.today().isoformat()
+    yr = year or dt[:4]
+    ws = _get_worksheet("Savings", year=yr)
     _ensure_savings_headers_on_write(ws)
 
     existing = _with_retry(lambda: ws.get("A4:E505")) or []
@@ -507,7 +580,6 @@ def create_savings_in_sheet(entry_type: str, amount: float, note: str, tx_date: 
                 last_si = parsed_si
 
     si_no = last_si + 1
-    dt = _normalize_date(tx_date, (tx_date or date.today().isoformat())[:7]) if tx_date else date.today().isoformat()
     direction = "out" if str(entry_type).lower() == "out" else "in"
     label = (note or "").strip() or ("Withdrawal" if direction == "out" else "Deposit")
     _with_retry(
@@ -517,16 +589,17 @@ def create_savings_in_sheet(entry_type: str, amount: float, note: str, tx_date: 
             value_input_option="USER_ENTERED",
         )
     )
-    invalidate_cache("savings:all")
+    invalidate_cache(f"savings:{yr}:all")
     return {"id": str(next_row), "si_no": si_no, "type": direction, "amount": float(amount), "note": label, "date": dt}
 
 
-def delete_savings_from_sheet(entry_id: str) -> bool:
+def delete_savings_from_sheet(entry_id: str, year: Optional[str] = None) -> bool:
+    yr = year or (os.getenv("DEFAULT_SHEET_YEAR", "2026").strip() or "2026")
     row_num = int(entry_id)
-    ws = _get_worksheet("Savings")
+    ws = _get_worksheet("Savings", year=yr)
     current = _with_retry(lambda: ws.get(f"A{row_num}:E{row_num}"))
     if not current or not current[0]:
         return False
     _with_retry(lambda: ws.delete_rows(row_num))
-    invalidate_cache("savings:all")
+    invalidate_cache(f"savings:{yr}:all")
     return True
