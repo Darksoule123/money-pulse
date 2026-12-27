@@ -1,6 +1,8 @@
 import calendar
 import os
 import re
+import statistics
+from collections import defaultdict
 from datetime import date, datetime, timedelta
 from typing import Optional
 
@@ -51,6 +53,7 @@ WEEKDAY_OFFSETS = {
     "sun": 6, "sunday": 6,
 }
 
+DOW_LABELS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 YM_RE = re.compile(r"^\d{4}-\d{2}$")
 
 
@@ -97,6 +100,51 @@ async def send_telegram(text: str, chat_id: Optional[str] = None) -> bool:
     async with httpx.AsyncClient(timeout=15) as client:
         resp = await client.post(url, json={"chat_id": target_chat, "text": text})
         return resp.status_code == 200
+
+
+def _parse_iso_date(raw: Optional[str]) -> Optional[date]:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    s = s.split(" ")[0]
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(s, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _prev_ym(ym: str) -> str:
+    year, month = map(int, ym.split("-"))
+    if month == 1:
+        return f"{year - 1}-12"
+    return f"{year}-{month - 1:02d}"
+
+
+def _best_zero_spend_streak(ym: str, spend_dates: set[date]) -> int:
+    year, month = map(int, ym.split("-"))
+    days_in_month = calendar.monthrange(year, month)[1]
+    start = date(year, month, 1)
+    end = date(year, month, days_in_month)
+    today = date.today()
+    if (year, month) == (today.year, today.month):
+        end = min(end, today)
+    elif (year, month) > (today.year, today.month):
+        return 0
+
+    best = 0
+    streak = 0
+    cur = start
+    while cur <= end:
+        if cur in spend_dates:
+            streak = 0
+        else:
+            streak += 1
+            if streak > best:
+                best = streak
+        cur += timedelta(days=1)
+    return best
 
 
 def compute_forecast_from_sheets(ym: str) -> dict:
@@ -156,17 +204,35 @@ def summary(month: Optional[str] = None):
     all_txs = list_transactions_from_sheet(limit=1000)
 
     by_month: dict[str, dict[str, float]] = {}
+    dow_totals = [0.0] * 7
+    dow_counts = [0] * 7
+    desc_totals: dict[str, float] = defaultdict(float)
+
     for t in all_txs:
         m = (t.get("date") or "")[:7]
         if not YM_RE.match(m):
             continue
-        bucket = by_month.setdefault(m, {"month": m, "variable_spend": 0.0, "fixed_spend": 0.0, "investment_spend": 0.0})
-        if t["expense_type"] == "variable":
-            bucket["variable_spend"] += t["amount"]
-        elif t["expense_type"] == "fixed":
-            bucket["fixed_spend"] += t["amount"]
+        bucket = by_month.setdefault(
+            m,
+            {"month": m, "variable_spend": 0.0, "fixed_spend": 0.0, "investment_spend": 0.0},
+        )
+        amt = float(t.get("amount") or 0.0)
+        exp_type = t.get("expense_type")
+        if exp_type == "variable":
+            bucket["variable_spend"] += amt
+        elif exp_type == "fixed":
+            bucket["fixed_spend"] += amt
         else:
-            bucket["investment_spend"] += t["amount"]
+            bucket["investment_spend"] += amt
+
+        if m == ym:
+            parsed = _parse_iso_date(t.get("date"))
+            if parsed is not None and exp_type == "variable":
+                wd = parsed.weekday()
+                dow_totals[wd] += amt
+                dow_counts[wd] += 1
+            label = str(t.get("description") or t.get("category") or "Item").strip()
+            desc_totals[label] += amt
 
     monthly_series = [
         {
@@ -178,11 +244,26 @@ def summary(month: Optional[str] = None):
         for _, v in sorted(by_month.items())
     ]
 
+    dow_series = [
+        {
+            "dow": DOW_LABELS[i],
+            "total": round(dow_totals[i], 2),
+            "avg": round(dow_totals[i] / dow_counts[i], 2) if dow_counts[i] else 0.0,
+            "count": dow_counts[i],
+        }
+        for i in range(7)
+    ]
+
+    top_descriptions = [
+        {"description": k, "amount": round(v, 2)}
+        for k, v in sorted(desc_totals.items(), key=lambda item: item[1], reverse=True)[:10]
+    ]
+
     return {
         "forecast": forecast,
         "monthly_series": monthly_series,
-        "dow_series": [],
-        "top_descriptions": [],
+        "dow_series": dow_series,
+        "top_descriptions": top_descriptions,
         "review_count": 0,
     }
 
@@ -190,13 +271,25 @@ def summary(month: Optional[str] = None):
 @app.get("/analytics/overview")
 def analytics_overview(month: Optional[str] = None):
     ym = month or datetime.now().strftime("%Y-%m")
+    if not YM_RE.match(ym):
+        raise HTTPException(status_code=400, detail="Invalid month; expected YYYY-MM")
+
     forecast = compute_forecast_from_sheets(ym)
     txs = list_transactions_from_sheet(month=ym)
+    prev_ym = _prev_ym(ym)
+    try:
+        prev_txs = list_transactions_from_sheet(month=prev_ym)
+    except Exception:
+        prev_txs = []
+
     var_txs = sorted(
         [t for t in txs if t["expense_type"] == "variable"],
         key=lambda x: x["amount"],
         reverse=True,
     )
+    var_amounts = [float(t["amount"]) for t in var_txs if float(t["amount"]) > 0]
+    median_ticket = round(float(statistics.median(var_amounts)), 2) if var_amounts else 0.0
+
     total_var = sum(t["amount"] for t in var_txs) or 1.0
     cum = 0.0
     pareto = []
@@ -208,17 +301,106 @@ def analytics_overview(month: Optional[str] = None):
             "amount": t["amount"],
             "cum_pct": round((cum / total_var) * 100, 1),
         })
-    median_ticket = var_txs[len(var_txs) // 2]["amount"] if var_txs else 0.0
+
+    # Month-over-month category deltas
+    curr_cats: dict[str, float] = defaultdict(float)
+    prev_cats: dict[str, float] = defaultdict(float)
+    cat_counts: dict[str, int] = defaultdict(int)
+    spend_dates: set[date] = set()
+    week_buckets: dict[date, dict[str, float]] = defaultdict(lambda: {"variable": 0.0, "total": 0.0})
+
+    for t in txs:
+        cat = str(t.get("category") or "Uncategorised").strip()
+        amt = float(t.get("amount") or 0.0)
+        curr_cats[cat] += amt
+        cat_counts[cat] += 1
+
+        parsed = _parse_iso_date(t.get("date"))
+        if parsed is not None:
+            spend_dates.add(parsed)
+            monday = parsed - timedelta(days=parsed.weekday())
+            week_buckets[monday]["total"] += amt
+            if t["expense_type"] == "variable":
+                week_buckets[monday]["variable"] += amt
+
+    for t in prev_txs:
+        cat = str(t.get("category") or "Uncategorised").strip()
+        prev_cats[cat] += float(t.get("amount") or 0.0)
+
+    category_deltas = []
+    for cat in sorted(set(curr_cats) | set(prev_cats)):
+        cur_val = round(curr_cats[cat], 2)
+        prev_val = round(prev_cats[cat], 2)
+        delta = round(cur_val - prev_val, 2)
+        pct_change = round((delta / prev_val) * 100, 1) if prev_val > 0 else None
+        category_deltas.append({
+            "category": cat,
+            "current": cur_val,
+            "previous": prev_val,
+            "delta": delta,
+            "pct_change": pct_change,
+        })
+    category_deltas.sort(key=lambda item: abs(item["delta"]), reverse=True)
+
+    # Week-over-Week (Mon-Sun)
+    wow_dow = [
+        {
+            "week_start": wk.isoformat(),
+            "week_end": (wk + timedelta(days=6)).isoformat(),
+            "variable_spend": round(vals["variable"], 2),
+            "total_spend": round(vals["total"], 2),
+        }
+        for wk, vals in sorted(week_buckets.items())
+    ]
+
+    # Spike alerts (>= 2x median variable ticket)
+    threshold = median_ticket * 2.0 if median_ticket > 0 else float("inf")
+    anomalies = [
+        {
+            "id": t["id"],
+            "description": t["description"],
+            "category": t["category"],
+            "date": t["date"],
+            "amount": t["amount"],
+            "ratio_to_median": round(t["amount"] / median_ticket, 2) if median_ticket > 0 else None,
+        }
+        for t in var_txs
+        if t["amount"] >= threshold
+    ]
+
+    # Category breakdown for extra context
+    total_all = sum(curr_cats.values()) or 1.0
+    category_breakdown = [
+        {
+            "category": cat,
+            "amount": round(amt, 2),
+            "count": cat_counts[cat],
+            "share_pct": round((amt / total_all) * 100, 1),
+        }
+        for cat, amt in sorted(curr_cats.items(), key=lambda item: item[1], reverse=True)
+    ]
+
+    month_elapsed_pct = round((forecast["days_elapsed"] / forecast["days_in_month"]) * 100, 1)
+    spending_pace = {
+        "month_elapsed_pct": month_elapsed_pct,
+        "cap_used_pct": forecast["pct_of_cap"],
+        "pace_delta_pct": round(forecast["pct_of_cap"] - month_elapsed_pct, 1),
+        "status": "ahead" if forecast["pct_of_cap"] > month_elapsed_pct + 5 else ("behind" if forecast["pct_of_cap"] < month_elapsed_pct - 5 else "on_track"),
+    }
+
     return {
         "month": ym,
+        "previous_month": prev_ym,
         "forecast": forecast,
         "median_variable_ticket": median_ticket,
-        "zero_spend_streak_best_days": 0,
-        "anomalies": [],
+        "zero_spend_streak_best_days": _best_zero_spend_streak(ym, spend_dates),
+        "anomalies": anomalies,
         "sources": [{"source": "sheets", "count": len(txs)}],
-        "category_deltas": [],
-        "wow_dow": [],
+        "category_deltas": category_deltas,
+        "wow_dow": wow_dow,
         "pareto_top": pareto,
+        "category_breakdown": category_breakdown,
+        "spending_pace": spending_pace,
     }
 
 
