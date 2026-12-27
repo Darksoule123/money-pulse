@@ -2,7 +2,7 @@ import json
 import os
 import threading
 import time
-from datetime import date
+from datetime import date, datetime
 from typing import Any, Callable, Optional, TypeVar
 
 import gspread
@@ -132,6 +132,18 @@ def _parse_num(val: Any, default: float = 0.0) -> float:
         return default
 
 
+def _normalize_date(raw: Any, ym: str) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return f"{ym}-01"
+    for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d", "%d/%m/%y"):
+        try:
+            return datetime.strptime(s, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return s
+
+
 def month_tab_name(ym: str) -> str:
     parts = (ym or "").split("-")
     if len(parts) != 2 or parts[1] not in MONTH_TABS:
@@ -250,18 +262,34 @@ def _parse_month_rows_from_grid(ym: str, grid: list[list[Any]]) -> list[dict[str
     for idx, r in enumerate(rows, start=6):
         if not any(str(c).strip() for c in r):
             continue
-        si_no = str(r[0]).strip() if len(r) > 0 else str(idx - 5)
+
+        si_raw = str(r[0]).strip() if len(r) > 0 else ""
         desc = str(r[1]).strip() if len(r) > 1 else ""
-        cat = str(r[2]).strip() if len(r) > 2 else "Uncategorised"
-        dt = str(r[3]).strip() if len(r) > 3 else f"{ym}-01"
-        amt = _parse_num(r[4] if len(r) > 4 else 0.0)
+        cat = str(r[2]).strip() if len(r) > 2 else ""
+        dt_raw = str(r[3]).strip() if len(r) > 3 else ""
+        amt_raw = str(r[4]).strip() if len(r) > 4 else ""
+
+        if desc.lower() in {"description", "total", "subtotal", "si no"} or cat.lower() == "category":
+            continue
+        if not desc and not cat and not dt_raw and not amt_raw:
+            continue
+
+        amt = _parse_num(amt_raw, default=0.0)
+        if amt == 0.0 and not desc and not cat:
+            continue
+        if amt_raw == "" and not dt_raw:
+            continue
+
+        dt = _normalize_date(dt_raw, ym)
+        cat_clean = cat or "Uncategorised"
+
         out.append({
             "id": f"{ym}-{idx}",
             "row_number": idx,
-            "si_no": si_no,
-            "description": desc,
-            "category": cat,
-            "expense_type": classify_expense(cat),
+            "si_no": si_raw or str(idx - 5),
+            "description": desc or cat_clean,
+            "category": cat_clean,
+            "expense_type": classify_expense(cat_clean),
             "date": dt,
             "amount": amt,
             "source": "sheets",
@@ -346,7 +374,7 @@ def create_transaction_in_sheet(
     tx_date: Optional[str] = None,
     source: str = "web_app",
 ) -> dict[str, Any]:
-    dt = tx_date or date.today().isoformat()
+    dt = _normalize_date(tx_date, (tx_date or date.today().isoformat())[:7]) if tx_date else date.today().isoformat()
     ym = dt[:7]
     tab = month_tab_name(ym)
     ws = _get_worksheet(tab)
@@ -406,7 +434,8 @@ def patch_transaction_in_sheet(
     si_no = row[0] if len(row) > 0 else row_num - 5
     desc = description.strip() if description is not None else (row[1] if len(row) > 1 else "")
     cat = category.strip() if category is not None else (row[2] if len(row) > 2 else "Uncategorised")
-    dt = tx_date or (row[3] if len(row) > 3 else f"{ym}-01")
+    dt_raw = tx_date if tx_date is not None else (row[3] if len(row) > 3 else "")
+    dt = _normalize_date(dt_raw, ym)
     amt = float(amount) if amount is not None else _parse_num(row[4] if len(row) > 4 else 0.0)
     _with_retry(
         lambda: ws.update(
@@ -478,7 +507,7 @@ def create_savings_in_sheet(entry_type: str, amount: float, note: str, tx_date: 
                 last_si = parsed_si
 
     si_no = last_si + 1
-    dt = tx_date or date.today().isoformat()
+    dt = _normalize_date(tx_date, (tx_date or date.today().isoformat())[:7]) if tx_date else date.today().isoformat()
     direction = "out" if str(entry_type).lower() == "out" else "in"
     label = (note or "").strip() or ("Withdrawal" if direction == "out" else "Deposit")
     _with_retry(
