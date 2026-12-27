@@ -29,6 +29,8 @@ TIER_30K = 30000.0
 TIER_32K = 32000.0
 TIER_33_5K = 33500.0
 
+_SHEET_ERRORS = {"#ref!", "#div/0!", "#value!", "#n/a", "#name?", "#num!", "#null!"}
+
 CACHE_TTL_SECONDS = 90.0
 _LOCK = threading.Lock()
 _CACHE: dict[str, tuple[float, Any]] = {}
@@ -188,6 +190,8 @@ def _parse_num(val: Any, default: float = 0.0) -> float:
     if val is None or val == "":
         return default
     cleaned = str(val).replace("₹", "").replace(",", "").strip()
+    if cleaned.lower() in _SHEET_ERRORS or cleaned.lower().startswith("err:"):
+        return default
     try:
         return float(cleaned)
     except ValueError:
@@ -198,12 +202,20 @@ def _normalize_date(raw: Any, ym: str) -> str:
     s = str(raw or "").strip()
     if not s:
         return f"{ym}-01"
-    for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d", "%d/%m/%y"):
+    s = s.split("T")[0].split(" ")[0]
+    for fmt in (
+        "%d/%m/%Y",
+        "%d-%m-%Y",
+        "%Y-%m-%d",
+        "%d/%m/%y",
+        "%Y/%m/%d",
+        "%m/%d/%Y",
+    ):
         try:
             return datetime.strptime(s, fmt).strftime("%Y-%m-%d")
         except ValueError:
             continue
-    return s
+    return f"{ym}-01"
 
 
 def month_tab_name(ym: str) -> str:

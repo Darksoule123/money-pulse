@@ -133,8 +133,25 @@ function normalizeSavingsList(raw) {
     );
 }
 
+function clampTooltip(clientX, clientY, containerEl, tooltipW = 240, tooltipH = 58) {
+  const rect = containerEl?.getBoundingClientRect();
+  if (!rect) return { left: 8, top: 8 };
+  const relX = clientX - rect.left;
+  const relY = clientY - rect.top;
+  const left = Math.min(
+    Math.max(relX - tooltipW / 2, 8),
+    Math.max(rect.width - tooltipW - 8, 8)
+  );
+  const top =
+    relY - tooltipH - 12 >= 8
+      ? relY - tooltipH - 12
+      : Math.min(relY + 14, Math.max(rect.height - tooltipH - 8, 8));
+  return { left, top };
+}
+
 function MonthlyLineChart({ series, activeMonth, onSelectMonth }) {
   const [hover, setHover] = useState(null);
+  const wrapRef = useRef(null);
 
   if (!series.length) {
     return (
@@ -166,8 +183,13 @@ function MonthlyLineChart({ series, activeMonth, onSelectMonth }) {
   const linePath = pts.map((p, i) => `${i === 0 ? "M" : "L"} ${p.x} ${p.y}`).join(" ");
   const areaPath = `${linePath} L ${pts[pts.length - 1].x} ${padT + plotH} L ${pts[0].x} ${padT + plotH} Z`;
 
+  function updateHover(e, p) {
+    const pos = clampTooltip(e.clientX, e.clientY, wrapRef.current, 260, 58);
+    setHover({ ...p, ...pos });
+  }
+
   return (
-    <div style={{ position: "relative" }}>
+    <div ref={wrapRef} style={{ position: "relative" }}>
       <svg viewBox={`0 0 ${w} ${h}`} style={{ width: "100%", height: 190, overflow: "visible" }}>
         <line
           x1={padL}
@@ -193,7 +215,8 @@ function MonthlyLineChart({ series, activeMonth, onSelectMonth }) {
               key={p.month}
               style={{ cursor: "pointer" }}
               onClick={() => onSelectMonth(Number(p.month.slice(5)))}
-              onMouseEnter={() => setHover(p)}
+              onMouseEnter={(e) => updateHover(e, p)}
+              onMouseMove={(e) => updateHover(e, p)}
               onMouseLeave={() => setHover(null)}
             >
               <circle cx={p.x} cy={p.y} r={14} fill="transparent" />
@@ -225,8 +248,9 @@ function MonthlyLineChart({ series, activeMonth, onSelectMonth }) {
         <div
           style={{
             position: "absolute",
-            top: 4,
-            right: 4,
+            top: hover.top,
+            left: hover.left,
+            width: 260,
             background: "var(--surface, #141416)",
             border: "1px solid rgba(212,175,55,0.45)",
             borderRadius: 8,
@@ -234,6 +258,7 @@ function MonthlyLineChart({ series, activeMonth, onSelectMonth }) {
             fontSize: 12,
             pointerEvents: "none",
             zIndex: 10,
+            boxShadow: "var(--shadow)",
           }}
         >
           <div style={{ fontWeight: 700, color: "var(--gold)" }}>
@@ -251,6 +276,7 @@ function MonthlyLineChart({ series, activeMonth, onSelectMonth }) {
 
 function WeeklyDowBarChart({ rows, currentWeekStart, prevWeekStart }) {
   const [hover, setHover] = useState(null);
+  const wrapRef = useRef(null);
 
   const w = 780;
   const h = 200;
@@ -265,8 +291,13 @@ function WeeklyDowBarChart({ rows, currentWeekStart, prevWeekStart }) {
   const groupW = plotW / 7;
   const barW = Math.min(24, groupW * 0.34);
 
+  function updateHover(e, payload) {
+    const pos = clampTooltip(e.clientX, e.clientY, wrapRef.current, 230, 56);
+    setHover({ ...payload, ...pos });
+  }
+
   return (
-    <div style={{ position: "relative" }}>
+    <div ref={wrapRef} style={{ position: "relative" }}>
       <svg viewBox={`0 0 ${w} ${h}`} style={{ width: "100%", height: 200, overflow: "visible" }}>
         <line
           x1={padL}
@@ -281,6 +312,17 @@ function WeeklyDowBarChart({ rows, currentWeekStart, prevWeekStart }) {
           const prevH = Math.max((r.prevTotal / maxVal) * plotH, r.prevTotal > 0 ? 4 : 0);
           const currH = Math.max((r.currTotal / maxVal) * plotH, r.currTotal > 0 ? 4 : 0);
 
+          const prevPayload = {
+            label: `${DOW[r.dow]} · Last week (${r.prevDate})`,
+            amount: r.prevTotal,
+            count: r.prevCount,
+          };
+          const currPayload = {
+            label: `${DOW[r.dow]} · This week (${r.currDate})`,
+            amount: r.currTotal,
+            count: r.currCount,
+          };
+
           return (
             <g key={r.dow}>
               <rect
@@ -291,13 +333,8 @@ function WeeklyDowBarChart({ rows, currentWeekStart, prevWeekStart }) {
                 rx={3}
                 fill="#71717a"
                 style={{ cursor: "pointer" }}
-                onMouseEnter={() =>
-                  setHover({
-                    label: `${DOW[r.dow]} · Last week (${r.prevDate})`,
-                    amount: r.prevTotal,
-                    count: r.prevCount,
-                  })
-                }
+                onMouseEnter={(e) => updateHover(e, prevPayload)}
+                onMouseMove={(e) => updateHover(e, prevPayload)}
                 onMouseLeave={() => setHover(null)}
               />
               <rect
@@ -308,13 +345,8 @@ function WeeklyDowBarChart({ rows, currentWeekStart, prevWeekStart }) {
                 rx={3}
                 fill={r.dow === 0 || r.dow === 6 ? "#eab308" : "#d4af37"}
                 style={{ cursor: "pointer" }}
-                onMouseEnter={() =>
-                  setHover({
-                    label: `${DOW[r.dow]} · This week (${r.currDate})`,
-                    amount: r.currTotal,
-                    count: r.currCount,
-                  })
-                }
+                onMouseEnter={(e) => updateHover(e, currPayload)}
+                onMouseMove={(e) => updateHover(e, currPayload)}
                 onMouseLeave={() => setHover(null)}
               />
               <text
@@ -336,8 +368,9 @@ function WeeklyDowBarChart({ rows, currentWeekStart, prevWeekStart }) {
         <div
           style={{
             position: "absolute",
-            top: 4,
-            right: 4,
+            top: hover.top,
+            left: hover.left,
+            width: 230,
             background: "var(--surface, #141416)",
             border: "1px solid rgba(212,175,55,0.45)",
             borderRadius: 8,
@@ -345,6 +378,7 @@ function WeeklyDowBarChart({ rows, currentWeekStart, prevWeekStart }) {
             fontSize: 12,
             pointerEvents: "none",
             zIndex: 10,
+            boxShadow: "var(--shadow)",
           }}
         >
           <div style={{ fontWeight: 700, color: "var(--gold)" }}>{hover.label}</div>
@@ -441,8 +475,6 @@ function CategorySankeyDiagram({ income, extras, txs, savings, remaining }) {
     </svg>
   );
 }
-
-const WEEKDAY_LABELS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
 export default function App() {
   const [theme, setTheme] = useState(() => localStorage.getItem("mp_theme") || "dark");
@@ -796,7 +828,6 @@ export default function App() {
     loadBudgetAndSavings(month);
   }, [month]);
 
-  // Cross-device sync for savings and budget on focus, tab visibility, and active tab polling
   useEffect(() => {
     function onFocus() {
       syncSavings({ silent: true, sourceLabel: "focus" });
@@ -1316,7 +1347,8 @@ export default function App() {
     };
   }, [savForm.date, yearNum, monthNum]);
 
-  const months = (data?.monthly_series || []).filter((m) => m.month >= "2026-02");
+  const months = data?.monthly_series || [];
+  const topSpends = analyticsData?.top_variable_spends ?? analyticsData?.pareto_top ?? [];
 
   const currWeekStartISO = toISO(
     startOfWeekSun(
@@ -1626,59 +1658,28 @@ export default function App() {
                 )}
               </div>
 
-              <div
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))",
-                  gap: 14,
-                }}
-              >
-                <div className="card">
-                  <div className="stat-label" style={{ marginBottom: 10 }}>
-                    Week-over-Week (Mon–Sun Variable)
-                  </div>
-                  {(analyticsData.wow_dow || []).length === 0 ? (
-                    <div style={{ fontSize: 12, color: "var(--muted)" }}>No weekly data yet.</div>
-                  ) : (
-                    <table>
-                      <tbody>
-                        {(analyticsData.wow_dow || []).map((d, idx) => (
-                          <tr key={d.label || idx}>
-                            <td>{d.label || WEEKDAY_LABELS[idx]}</td>
-                            <td className="amt">
-                              {fmt(d.current_week)}{" "}
-                              <span className="muted">vs {fmt(d.prior_week)}</span>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  )}
+              <div className="card">
+                <div className="stat-label" style={{ marginBottom: 10 }}>
+                  Top Variable Spends
                 </div>
-
-                <div className="card">
-                  <div className="stat-label" style={{ marginBottom: 10 }}>
-                    Pareto Top Spends
-                  </div>
-                  {(analyticsData.pareto_top || []).length === 0 ? (
-                    <div style={{ fontSize: 12, color: "var(--muted)" }}>No Pareto entries yet.</div>
-                  ) : (
-                    <table>
-                      <tbody>
-                        {(analyticsData.pareto_top || []).slice(0, 8).map((p, idx) => (
-                          <tr key={`${p.description}-${idx}`}>
-                            <td>
-                              {p.description} <span className="cat">({p.category})</span>
-                            </td>
-                            <td className="amt">
-                              {fmt(p.amount)} <span className="muted">· {p.cum_pct}%</span>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  )}
-                </div>
+                {topSpends.length === 0 ? (
+                  <div style={{ fontSize: 12, color: "var(--muted)" }}>No top spend entries yet.</div>
+                ) : (
+                  <table>
+                    <tbody>
+                      {topSpends.slice(0, 8).map((p, idx) => (
+                        <tr key={`${p.description}-${idx}`}>
+                          <td>
+                            {p.description} <span className="cat">({p.category})</span>
+                          </td>
+                          <td className="amt">
+                            {fmt(p.amount)} <span className="muted">· {p.cum_pct}%</span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
               </div>
 
               {(analyticsData.anomalies || []).length > 0 && (
@@ -1695,7 +1696,10 @@ export default function App() {
                             {a.description} <span className="cat">({a.category})</span>
                           </td>
                           <td className="amt over">
-                            {fmt(a.amount)} <span className="muted">· med {fmt(a.median)}</span>
+                            {fmt(a.amount)}{" "}
+                            <span className="muted">
+                              · med {fmt(a.category_median ?? a.median)}
+                            </span>
                           </td>
                         </tr>
                       ))}
