@@ -19,6 +19,7 @@ from sheets_db import (
     create_transaction_in_sheet,
     delete_savings_from_sheet,
     delete_transaction_from_sheet,
+    get_account_balance_from_sheet,
     get_budget_from_sheet,
     list_savings_from_sheet,
     list_transactions_from_sheet,
@@ -219,6 +220,7 @@ def summary(month: Optional[str] = None):
         raise HTTPException(status_code=400, detail="Invalid month; expected YYYY-MM")
     year_prefix = ym[:4]
     forecast = compute_forecast_from_sheets(ym)
+    account_balance = get_account_balance_from_sheet(ym)
     all_txs = list_transactions_from_sheet(limit=5000, years=[year_prefix])
 
     by_month: dict[str, dict[str, float]] = {}
@@ -289,6 +291,10 @@ def summary(month: Optional[str] = None):
 
     return {
         "forecast": forecast,
+        "account_balance": account_balance,
+        "total_account_balance": account_balance["total_account_balance"],
+        "savings_balance": account_balance["savings_balance"],
+        "month_left": account_balance["month_left"],
         "monthly_series": monthly_series,
         "dow_series": dow_series,
         "top_descriptions": top_descriptions,
@@ -303,6 +309,7 @@ def analytics_overview(month: Optional[str] = None):
         raise HTTPException(status_code=400, detail="Invalid month; expected YYYY-MM")
 
     forecast = compute_forecast_from_sheets(ym)
+    account_balance = get_account_balance_from_sheet(ym)
     txs = list_transactions_from_sheet(month=ym)
     prev_ym = _prev_ym(ym)
     try:
@@ -420,6 +427,10 @@ def analytics_overview(month: Optional[str] = None):
         "month": ym,
         "previous_month": prev_ym,
         "forecast": forecast,
+        "account_balance": account_balance,
+        "total_account_balance": account_balance["total_account_balance"],
+        "savings_balance": account_balance["savings_balance"],
+        "month_left": account_balance["month_left"],
         "median_variable_ticket": median_ticket,
         "zero_spend_streak_best_days": _best_zero_spend_streak(ym, spend_dates),
         "anomalies": anomalies,
@@ -459,7 +470,14 @@ async def create_transaction(tx: TxCreate):
             source=tx.source,
         )
         forecast = compute_forecast_from_sheets(ym)
-        return {"status": "saved", "id": created["id"], "forecast": forecast, "alerts_sent": []}
+        account_balance = get_account_balance_from_sheet(ym)
+        return {
+            "status": "saved",
+            "id": created["id"],
+            "forecast": forecast,
+            "account_balance": account_balance,
+            "alerts_sent": [],
+        }
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Sheets write error: {exc}") from exc
 

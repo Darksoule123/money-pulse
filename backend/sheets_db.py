@@ -700,6 +700,8 @@ def create_savings_in_sheet(
         )
     )
     invalidate_cache(f"savings:{yr}:")
+    invalidate_cache(f"savings_b1:{yr}")
+    invalidate_cache("summary")
     return {
         "id": f"{yr}-{next_row}",
         "year": yr,
@@ -720,4 +722,39 @@ def delete_savings_from_sheet(entry_id: str, year: Optional[str] = None) -> bool
         return False
     _with_retry(lambda: ws.delete_rows(row_num))
     invalidate_cache(f"savings:{yr}:")
+    invalidate_cache(f"savings_b1:{yr}")
+    invalidate_cache("summary")
     return True
+
+
+def get_savings_balance_cell(year: Optional[str] = None) -> float:
+    yr = year or _default_year()
+    cache_key = f"savings_b1:{yr}"
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        ws = _get_worksheet("Savings", year=yr)
+        try:
+            raw = _with_retry(lambda: ws.acell("B1", value_render_option="UNFORMATTED_VALUE").value)
+        except TypeError:
+            raw = _with_retry(lambda: ws.acell("B1").value)
+        val = _parse_num(raw, 0.0)
+    except Exception:
+        val = 0.0
+    _cache_set(cache_key, val)
+    return val
+
+
+def get_account_balance_from_sheet(ym: str) -> dict[str, Any]:
+    yr = _year_from_ym(ym)
+    budget = get_budget_from_sheet(ym)
+    month_left = float(budget.get("left", 0.0))
+    savings_balance = get_savings_balance_cell(year=yr)
+    return {
+        "month": ym,
+        "year": yr,
+        "month_left": round(month_left, 2),
+        "savings_balance": round(savings_balance, 2),
+        "total_account_balance": round(month_left + savings_balance, 2),
+    }

@@ -990,8 +990,19 @@ export default function App() {
       });
       if (res.ok) {
         const created = await res.json();
-        if (created.forecast) {
-          setData((prev) => (prev ? { ...prev, forecast: created.forecast } : prev));
+        if (created.forecast || created.account_balance) {
+          setData((prev) => ({
+            ...(prev || {}),
+            ...(created.forecast ? { forecast: created.forecast } : {}),
+            ...(created.account_balance
+              ? {
+                  account_balance: created.account_balance,
+                  total_account_balance: created.account_balance.total_account_balance,
+                  savings_balance: created.account_balance.savings_balance,
+                  month_left: created.account_balance.month_left,
+                }
+              : {}),
+          }));
         }
         await loadSummaryAndTxs(month, listMode);
         return;
@@ -1085,7 +1096,10 @@ export default function App() {
         return;
       }
       incomeDraftDirtyRef.current = false;
-      await syncBudget(month, { silent: true, forceDraft: true });
+      await Promise.all([
+        syncBudget(month, { silent: true, forceDraft: true }),
+        loadSummaryAndTxs(month, listMode),
+      ]);
       flash("Salary saved & synced");
     } catch (err) {
       const msg = `Salary network error: ${err?.message || "check API URL"}`;
@@ -1115,7 +1129,10 @@ export default function App() {
         body: JSON.stringify(payload),
       });
       if (res.ok) {
-        await syncBudget(month, { silent: true });
+        await Promise.all([
+          syncBudget(month, { silent: true }),
+          loadSummaryAndTxs(month, listMode),
+        ]);
         flash("Inflow added & synced");
         return;
       }
@@ -1139,7 +1156,10 @@ export default function App() {
       try {
         const res = await fetch(`${API}/budget/inflows/${id}`, { method: "DELETE" });
         if (res.ok) {
-          await syncBudget(month, { silent: true });
+          await Promise.all([
+            syncBudget(month, { silent: true }),
+            loadSummaryAndTxs(month, listMode),
+          ]);
           flash("Inflow removed & synced");
           return;
         }
@@ -1207,7 +1227,10 @@ export default function App() {
 
       setSavForm((p) => ({ ...p, amount: "", note: "" }));
       setSavingsSyncError("");
-      await syncSavings({ silent: true, sourceLabel: "post-verify" });
+      await Promise.all([
+        syncSavings({ silent: true, sourceLabel: "post-verify" }),
+        loadSummaryAndTxs(month, listMode),
+      ]);
       flash("Savings synced");
     } catch (err) {
       const msg = `Savings network error: ${err?.message || "check API URL"}`;
@@ -1258,7 +1281,10 @@ export default function App() {
     setSavings((p) => p.filter((x) => String(x.id) !== idStr));
     setSavingsSyncError("");
     if (!idStr.startsWith("local-")) {
-      await syncSavings({ silent: true, sourceLabel: "delete-verify" });
+      await Promise.all([
+        syncSavings({ silent: true, sourceLabel: "delete-verify" }),
+        loadSummaryAndTxs(month, listMode),
+      ]);
     }
     flash("Savings deleted & synced");
   }
@@ -1322,12 +1348,20 @@ export default function App() {
   const salary = Number(incomes[month] || 0);
   const availableBudget = salary + extrasTotal;
 
-  const savingsBalance = savings.reduce(
+  const computedSavingsBalance = savings.reduce(
     (a, s) => (s.type === "in" ? a + s.amount : a - s.amount),
     0
   );
+  const savingsBalance =
+    data?.account_balance?.savings_balance ?? data?.savings_balance ?? computedSavingsBalance;
   const totalOut = totalCashOut;
   const leftToSpend = availableBudget - totalOut;
+  const overviewMonthLeft =
+    data?.account_balance?.month_left ?? data?.month_left ?? leftToSpend;
+  const totalAccountBalance =
+    data?.account_balance?.total_account_balance ??
+    data?.total_account_balance ??
+    overviewMonthLeft + savingsBalance;
   const projectedBalance = leftToSpend + savingsBalance;
 
   const calCells = useMemo(
@@ -1538,6 +1572,25 @@ export default function App() {
             <div className="rail">
               <div className="rail-fill" style={{ width: `${spendPct}%` }} />
               <div className="rail-proj" style={{ left: `${projPct}%` }} />
+            </div>
+
+            <div className="stat-grid" style={{ marginTop: 16 }}>
+              <div className="card">
+                <div className="stat-label">Total Account Balance</div>
+                <div className={`stat-val ${totalAccountBalance < 0 ? "over" : "gold"}`}>
+                  {fmt(totalAccountBalance)}
+                </div>
+              </div>
+              <div className="card">
+                <div className="stat-label">Money Left (Salary − Spent)</div>
+                <div className={`stat-val ${overviewMonthLeft < 0 ? "over" : ""}`}>
+                  {fmt(overviewMonthLeft)}
+                </div>
+              </div>
+              <div className="card">
+                <div className="stat-label">Savings (Savings!B1)</div>
+                <div className="stat-val gold">{fmt(savingsBalance)}</div>
+              </div>
             </div>
           </section>
 
