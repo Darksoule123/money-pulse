@@ -235,7 +235,7 @@ def _ensure_month_headers_on_write(ws: gspread.Worksheet, base_cap: float = TIER
 
     b1 = _grid_cell(grid, 0, 1)
     if not str(b1 or "").startswith("="):
-        updates.append({"range": "A1:B1", "values": [["Total Spent", "=SUM(E6:E505)"]]})
+        updates.append({"range": "A1:B1", "values": [["Total Spent", "=SUM(E6:E)"]]})
 
     e2 = _grid_cell(grid, 1, 4)
     if str(e2 or "").strip() == "":
@@ -289,7 +289,7 @@ def _read_month_grid(ym: str) -> list[list[Any]]:
         return cached
     tab = month_tab_name(ym)
     ws = _get_worksheet(tab, year=yr)
-    grid = _with_retry(lambda: ws.get("A1:E505")) or []
+    grid = _with_retry(lambda: ws.get("A1:E")) or []
     _cache_set(cache_key, grid)
     return grid
 
@@ -485,15 +485,24 @@ def create_transaction_in_sheet(
     ws = _get_worksheet(tab, year=yr)
     _ensure_month_headers_on_write(ws)
 
-    existing = _with_retry(lambda: ws.get("A6:E505")) or []
+    existing = _with_retry(lambda: ws.get("A6:E")) or []
     next_row = 6
     last_si = 0
     for offset, r in enumerate(existing):
-        if any(str(c).strip() for c in r):
-            next_row = 6 + offset + 1
-            parsed_si = int(_parse_num(r[0] if r else 0, 0))
-            if parsed_si > last_si:
-                last_si = parsed_si
+        desc_cell = str(r[1]).strip() if len(r) > 1 else ""
+        cat_cell = str(r[2]).strip() if len(r) > 2 else ""
+        dt_cell = str(r[3]).strip() if len(r) > 3 else ""
+        amt_cell = str(r[4]).strip() if len(r) > 4 else ""
+
+        if desc_cell.lower() in {"description", "total", "subtotal", "si no"} or cat_cell.lower() == "category":
+            continue
+        if not (desc_cell or cat_cell or dt_cell or amt_cell):
+            continue
+
+        next_row = 6 + offset + 1
+        parsed_si = int(_parse_num(r[0] if r else 0, 0))
+        if parsed_si > last_si:
+            last_si = parsed_si
 
     si_no = last_si + 1
     cat = (category or "").strip() or "Uncategorised"
@@ -599,7 +608,7 @@ def list_savings_from_sheet(
             continue
         try:
             ws = _get_worksheet("Savings", year=yr)
-            rows = _with_retry(lambda: ws.get("A4:E505")) or []
+            rows = _with_retry(lambda: ws.get("A4:E")) or []
         except Exception:
             continue
         yr_entries: list[dict[str, Any]] = []
@@ -636,15 +645,21 @@ def create_savings_in_sheet(
     ws = _get_worksheet("Savings", year=yr)
     _ensure_savings_headers_on_write(ws)
 
-    existing = _with_retry(lambda: ws.get("A4:E505")) or []
+    existing = _with_retry(lambda: ws.get("A4:E")) or []
     next_row = 4
     last_si = 0
     for offset, r in enumerate(existing):
-        if any(str(c).strip() for c in r):
-            next_row = 4 + offset + 1
-            parsed_si = int(_parse_num(r[0] if r else 0, 0))
-            if parsed_si > last_si:
-                last_si = parsed_si
+        note_cell = str(r[1]).strip() if len(r) > 1 else ""
+        dir_cell = str(r[2]).strip() if len(r) > 2 else ""
+        dt_cell = str(r[3]).strip() if len(r) > 3 else ""
+        amt_cell = str(r[4]).strip() if len(r) > 4 else ""
+        if not (note_cell or dir_cell or dt_cell or amt_cell):
+            continue
+
+        next_row = 4 + offset + 1
+        parsed_si = int(_parse_num(r[0] if r else 0, 0))
+        if parsed_si > last_si:
+            last_si = parsed_si
 
     si_no = last_si + 1
     direction = "out" if str(entry_type).lower() == "out" else "in"
