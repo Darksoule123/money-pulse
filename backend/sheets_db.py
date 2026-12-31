@@ -229,6 +229,29 @@ def _grid_cell(grid: list[list[Any]], row_idx: int, col_idx: int) -> Any:
     return None
 
 
+def _ensure_hidden_summary_formulas(ws: gspread.Worksheet) -> None:
+    existing = _with_retry(lambda: ws.get("A600:B603")) or []
+    expected = [
+        ["Rent", '=SUMIF(C6:C599,"Rent",E6:E599)'],
+        ["Stocks", '=SUMIF(C6:C599,"Stocks",E6:E599)'],
+        ["Health Insurance", '=SUMIF(C6:C599,"Health Insurance",E6:E599)'],
+        ["Variable Spend", "=SUM(E6:E599)-B600-B601-B602"],
+    ]
+    needs_update = len(existing) < 4
+    if not needs_update:
+        for i, target in enumerate(expected):
+            row = existing[i]
+            label = str(row[0]).strip() if len(row) > 0 else ""
+            formula = str(row[1]).strip() if len(row) > 1 else ""
+            if label != target[0] or not formula.startswith("="):
+                needs_update = True
+                break
+    if needs_update:
+        _with_retry(
+            lambda: ws.update("A600:B603", expected, value_input_option="USER_ENTERED")
+        )
+
+
 def _ensure_month_headers_on_write(ws: gspread.Worksheet, base_cap: float = TIER_30K) -> None:
     grid = _with_retry(lambda: ws.get("A1:E5")) or []
     updates = []
@@ -259,6 +282,8 @@ def _ensure_month_headers_on_write(ws: gspread.Worksheet, base_cap: float = TIER
 
     if updates:
         _with_retry(lambda: ws.batch_update(updates, value_input_option="USER_ENTERED"))
+
+    _ensure_hidden_summary_formulas(ws)
 
 
 def _ensure_savings_headers_on_write(ws: gspread.Worksheet) -> None:
@@ -489,6 +514,9 @@ def create_transaction_in_sheet(
     next_row = 6
     last_si = 0
     for offset, r in enumerate(existing):
+        row_num = 6 + offset
+        if row_num >= 600:
+            continue
         desc_cell = str(r[1]).strip() if len(r) > 1 else ""
         cat_cell = str(r[2]).strip() if len(r) > 2 else ""
         dt_cell = str(r[3]).strip() if len(r) > 3 else ""
@@ -499,7 +527,7 @@ def create_transaction_in_sheet(
         if not (desc_cell or cat_cell or dt_cell or amt_cell):
             continue
 
-        next_row = 6 + offset + 1
+        next_row = row_num + 1
         parsed_si = int(_parse_num(r[0] if r else 0, 0))
         if parsed_si > last_si:
             last_si = parsed_si
