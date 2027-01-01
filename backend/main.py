@@ -15,8 +15,10 @@ from sheets_db import (
     TIER_30K,
     classify_expense,
     compute_tiered_caps,
+    create_inflow_in_sheet,
     create_savings_in_sheet,
     create_transaction_in_sheet,
+    delete_inflow_from_sheet,
     delete_savings_from_sheet,
     delete_transaction_from_sheet,
     get_account_balance_from_sheet,
@@ -83,6 +85,14 @@ class TxPatch(BaseModel):
 class BudgetPut(BaseModel):
     salary: float = 0.0
     monthly_cap: float = TIER_30K
+
+
+class InflowCreate(BaseModel):
+    month: str
+    type: str = "Refund"
+    amount: float
+    note: str = ""
+    origin_date: str = ""
 
 
 class SavingsCreate(BaseModel):
@@ -532,6 +542,37 @@ def put_budget(ym: str, payload: BudgetPut):
         return put_budget_to_sheet(ym, payload.salary, payload.monthly_cap)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Budget write error: {exc}") from exc
+
+
+@app.post("/budget/inflows")
+def create_inflow(payload: InflowCreate):
+    if payload.amount <= 0:
+        raise HTTPException(status_code=400, detail="Amount must be positive")
+    if not YM_RE.match(payload.month):
+        raise HTTPException(status_code=400, detail="Invalid month format; expected YYYY-MM")
+    try:
+        return create_inflow_in_sheet(
+            month=payload.month,
+            inflow_type=payload.type,
+            amount=payload.amount,
+            note=payload.note,
+            origin_date=payload.origin_date,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Inflow write error: {exc}") from exc
+
+
+@app.delete("/budget/inflows/{inflow_id}")
+def delete_inflow(inflow_id: str):
+    try:
+        ok = delete_inflow_from_sheet(inflow_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Inflow not found")
+        return {"status": "deleted", "id": inflow_id}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Inflow delete error: {exc}") from exc
 
 
 @app.get("/savings")

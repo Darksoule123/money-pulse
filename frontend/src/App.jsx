@@ -34,8 +34,15 @@ const fmt = (n) => {
   })}`;
 };
 
+function toISO(d) {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
 function todayISO() {
-  return new Date().toISOString().slice(0, 10);
+  return toISO(new Date());
 }
 
 function prevMonthStr(ym) {
@@ -56,13 +63,6 @@ function formatShortDate(iso) {
   const [y, m, d] = (iso || "").split("-").map(Number);
   if (!y || !m || !d) return iso || "Pick date";
   return `${d} ${MONTHS[m - 1]}`;
-}
-
-function toISO(d) {
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
 }
 
 function startOfWeekSun(iso) {
@@ -477,10 +477,16 @@ function CategorySankeyDiagram({ income, extras, txs, savings, remaining }) {
 }
 
 export default function App() {
+  const now = useMemo(() => new Date(), []);
+  const currentYear = now.getFullYear();
+  const currentMonth = now.getMonth() + 1;
+  const todayStr = toISO(now);
+  const currentYM = `${currentYear}-${String(currentMonth).padStart(2, "0")}`;
+
   const [theme, setTheme] = useState(() => localStorage.getItem("mp_theme") || "dark");
   const [page, setPage] = useState("overview");
-  const [yearNum, setYearNum] = useState(2026);
-  const [monthNum, setMonthNum] = useState(12);
+  const [yearNum, setYearNum] = useState(currentYear);
+  const [monthNum, setMonthNum] = useState(currentMonth);
   const [scope, setScope] = useState("month");
   const month = `${yearNum}-${String(monthNum).padStart(2, "0")}`;
 
@@ -499,9 +505,9 @@ export default function App() {
   });
   const [seenMonths, setSeenMonths] = useState(() => {
     try {
-      return JSON.parse(localStorage.getItem("mp_seen_months") || '["2026-11","2026-12"]');
+      return JSON.parse(localStorage.getItem("mp_seen_months") || "[]");
     } catch {
-      return ["2026-11", "2026-12"];
+      return [];
     }
   });
   const [sankeyMonth, setSankeyMonth] = useState(null);
@@ -532,13 +538,13 @@ export default function App() {
     amount: "",
     category: "Food",
     description: "",
-    date: "2026-12-25",
+    date: todayStr,
   });
   const [catOpen, setCatOpen] = useState(false);
   const catRef = useRef(null);
 
   const [calOpen, setCalOpen] = useState(false);
-  const [calMonth, setCalMonth] = useState(12);
+  const [calMonth, setCalMonth] = useState(currentMonth);
   const calRef = useRef(null);
 
   const [incomes, setIncomes] = useState(() => {
@@ -561,7 +567,7 @@ export default function App() {
     type: "Refund",
     amount: "",
     note: "",
-    originDate: "2026-12-25",
+    originDate: todayStr,
   });
   const [extraCalOpen, setExtraCalOpen] = useState(false);
   const extraCalRef = useRef(null);
@@ -577,7 +583,7 @@ export default function App() {
     type: "in",
     amount: "",
     note: "",
-    date: todayISO(),
+    date: todayStr,
   });
   const [savCalOpen, setSavCalOpen] = useState(false);
   const savCalRef = useRef(null);
@@ -912,13 +918,13 @@ export default function App() {
       (r) => r.date && (r.expense_type || classifyType(r.category)) === "variable"
     );
     const anchor =
-      month === "2026-12"
-        ? "2026-12-25"
+      month === currentYM
+        ? todayStr
         : varRows
             .filter((r) => r.date.startsWith(month))
             .map((r) => r.date)
             .sort()
-            .pop() || `${month}-25`;
+            .pop() || `${month}-01`;
 
     const currStart = startOfWeekSun(anchor);
     const prevStart = new Date(currStart);
@@ -946,7 +952,7 @@ export default function App() {
         prevCount: prevMatches.length,
       };
     });
-  }, [combinedAllTxs, month]);
+  }, [combinedAllTxs, month, currentYM, todayStr]);
 
   const lastLogged = useMemo(() => {
     if (!mergedTxs.length) return null;
@@ -1386,13 +1392,13 @@ export default function App() {
 
   const currWeekStartISO = toISO(
     startOfWeekSun(
-      month === "2026-12"
-        ? "2026-12-25"
+      month === currentYM
+        ? todayStr
         : combinedAllTxs
             .filter((r) => r.date?.startsWith(month))
             .map((r) => r.date)
             .sort()
-            .pop() || `${month}-25`
+            .pop() || `${month}-01`
     )
   );
   const prevWeekStartISO = (() => {
@@ -2253,7 +2259,7 @@ export default function App() {
                       onClick={() => {
                         const d = new Date(`${savForm.date}T00:00:00`);
                         d.setMonth(d.getMonth() - 1);
-                        setSavForm((p) => ({ ...p, date: d.toISOString().slice(0, 10) }));
+                        setSavForm((p) => ({ ...p, date: toISO(d) }));
                       }}
                     >
                       ‹
@@ -2267,7 +2273,7 @@ export default function App() {
                       onClick={() => {
                         const d = new Date(`${savForm.date}T00:00:00`);
                         d.setMonth(d.getMonth() + 1);
-                        setSavForm((p) => ({ ...p, date: d.toISOString().slice(0, 10) }));
+                        setSavForm((p) => ({ ...p, date: toISO(d) }));
                       }}
                     >
                       ›

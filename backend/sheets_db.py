@@ -395,6 +395,102 @@ def _parse_month_rows_from_grid(ym: str, grid: list[list[Any]]) -> list[dict[str
         })
     return out
 
+def _get_or_create_inflows_ws(year: str) -> gspread.Worksheet:
+    key = (year, "Inflows")
+    with _LOCK:
+        ws = _WORKSHEETS.get(key)
+    if ws is not None:
+        return ws
+    ss = _get_spreadsheet(year)
+    try:
+        ws = _with_retry(lambda: ss.worksheet("Inflows"))
+    except gspread.exceptions.WorksheetNotFound:
+        ws = _with_retry(lambda: ss.add_worksheet(title="Inflows", rows=200, cols=5))
+        _with_retry(
+            lambda: ws.update(
+                "A1:E1",
+                [["Month", "Type", "Amount", "Note", "OriginDate"]],
+                value_input_option="USER_ENTERED",
+            )
+        )
+    with _LOCK:
+        _WORKSHEETS[key] = ws
+    return ws
+
+
+def list_inflows_from_sheet(ym: Optional[str] = None, year: Optional[str] = None) -> list[dict[str, Any]]:
+    yr = _year_from_ym(ym) if ym else (year or _default_year())
+    cache_key = f"inflows:{yr}:all"
+    rows = _cache_get(cache_key)
+    if rows is None:
+        try:
+            ws = _get_or_create_inflows_ws(yr)
+            raw = _with_retry(lambda: ws.get("A2:E")) or []
+        except Exception:
+            raw = []
+        rows = []
+        for idx, r in enumerate(raw, start=2):
+            if not any(str(c).strip() for c in r):
+                continue
+            m = str(r[0]).strip() if len(r) > 0 else ""
+            rows.append({
+                "id": f"{yr}-{idx}",
+                "month": m,
+                "type": str(r[1]).strip() if len(r) > 1 else "Refund",
+                "amount": _parse_num(r[2] if len(r) > 2 else 0.0),
+                "note": str(r[3]).strip() if len(r) > 3 else "",
+                "origin_date": str(r[4]).strip() if len(r) > 4 else "",
+            })
+        _cache_set(cache_key, rows)
+    if ym:
+        return [r for r in rows if r["month"] == ym]
+    return rows
+
+
+def create_inflow_in_sheet(
+    month: str,
+    inflow_type: str,
+    amount: float,
+    note: str = "",
+    origin_date: str = "",
+) -> dict[str, Any]:
+    yr = _year_from_ym(month)
+    ws = _get_or_create_inflows_ws(yr)
+    existing = _with_retry(lambda: ws.get("A2:E")) or []
+    next_row = 2 + len(existing)
+    clean_note = (note or "").strip() or inflow_type
+    clean_date = _normalize_date(origin_date, month) if origin_date else f"{month}-01"
+    _with_retry(
+        lambda: ws.update(
+            f"A{next_row}:E{next_row}",
+            [[month, inflow_type, float(amount), clean_note, clean_date]],
+            value_input_option="USER_ENTERED",
+        )
+    )
+    invalidate_cache(f"inflows:{yr}:")
+    invalidate_cache(f"budget:{yr}:{month}")
+    invalidate_cache("summary")
+    return {
+        "id": f"{yr}-{next_row}",
+        "month": month,
+        "type": inflow_type,
+        "amount": float(amount),
+        "note": clean_note,
+        "origin_date": clean_date,
+    }
+
+
+def delete_inflow_from_sheet(inflow_id: str) -> bool:
+    yr, row_num = _parse_savings_id(inflow_id, _default_year())
+    ws = _get_or_create_inflows_ws(yr)
+    current = _with_retry(lambda: ws.get(f"A{row_num}:E{row_num}"))
+    if not current or not current[0]:
+        return False
+    _with_retry(lambda: ws.delete_rows(row_num))
+    invalidate_cache(f"inflows:{yr}:")
+    invalidate_cache(f"budget:{yr}:")
+    invalidate_cache("summary")
+    return True
 
 def get_budget_from_sheet(ym: str) -> dict[str, Any]:
     yr = _year_from_ym(ym)
@@ -425,7 +521,7 @@ def get_budget_from_sheet(ym: str) -> dict[str, Any]:
         "active_cap": tiered["active_var_cap"],
         "total_spent": round(total_spent, 2),
         "left": round(left, 2),
-        "extras": [],
+        "extras": list_inflows_from_sheet(ym=ym),
         "tiers": tiered,
     }
     _cache_set(cache_key, result)
