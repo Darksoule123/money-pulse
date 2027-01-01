@@ -395,6 +395,7 @@ def _parse_month_rows_from_grid(ym: str, grid: list[list[Any]]) -> list[dict[str
         })
     return out
 
+
 def _get_or_create_inflows_ws(year: str) -> gspread.Worksheet:
     key = (year, "Inflows")
     with _LOCK:
@@ -467,6 +468,11 @@ def create_inflow_in_sheet(
             value_input_option="USER_ENTERED",
         )
     )
+
+    budget = get_budget_from_sheet(month)
+    new_b4 = float(budget.get("salary", 0.0)) + float(amount)
+    put_budget_to_sheet(month, new_b4, budget.get("monthly_cap", TIER_30K))
+
     invalidate_cache(f"inflows:{yr}:")
     invalidate_cache(f"budget:{yr}:{month}")
     invalidate_cache("summary")
@@ -486,11 +492,23 @@ def delete_inflow_from_sheet(inflow_id: str) -> bool:
     current = _with_retry(lambda: ws.get(f"A{row_num}:E{row_num}"))
     if not current or not current[0]:
         return False
+
+    row = current[0]
+    month = str(row[0]).strip() if len(row) > 0 else ""
+    amt = _parse_num(row[2] if len(row) > 2 else 0.0)
+
     _with_retry(lambda: ws.delete_rows(row_num))
+
+    if month and amt > 0:
+        budget = get_budget_from_sheet(month)
+        new_b4 = max(0.0, float(budget.get("salary", 0.0)) - amt)
+        put_budget_to_sheet(month, new_b4, budget.get("monthly_cap", TIER_30K))
+
     invalidate_cache(f"inflows:{yr}:")
     invalidate_cache(f"budget:{yr}:")
     invalidate_cache("summary")
     return True
+
 
 def get_budget_from_sheet(ym: str) -> dict[str, Any]:
     yr = _year_from_ym(ym)
